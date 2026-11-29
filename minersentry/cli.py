@@ -31,14 +31,10 @@ from . import tamper as tamper_mod
 
 
 def _sweep(e: Engine, targets: list[int]) -> None:
-    """Memory-probe each target. One failure costs that PID only: with
+    """Deep-probe each target. One failure costs that PID only: with
     --gpu-only the scope is refreshed while this runs, and scan_memory raises
     for a PID that has left it, which used to end the whole sweep."""
-    for pid in targets:
-        try:
-            e.deep_probe(pid)
-        except Exception:  # noqa: BLE001
-            continue
+    e.deep_sweep(targets)
 
 
 def run_session(duration: float, cfg: Config | None = None,

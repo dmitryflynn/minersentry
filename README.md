@@ -7,8 +7,9 @@
 A behavioral cryptominer detector for **Windows 10/11 and Linux**. It catches
 CPU/GPU mining malware by **the work it has to do**, not by file hashes — so
 recompiled, packed, renamed, or process-injected miners still show up where a
-signature scanner misses them. On Linux it adds a hardware-performance-counter
-signal that detects a RandomX miner by its memory-hardness even when throttled.
+signature scanner misses them. It also reads the CPU's hardware performance
+counters, which recognise RandomX by the shape of its work even when the miner
+is throttled. On Windows this needs Administrator but no driver.
 
 > Defensive security tool. The included `samples/fake_miner.py` is a **benign**
 > test target — it reproduces miner *behaviors* but mines nothing and connects
@@ -41,7 +42,7 @@ CPU. MinerSentry scores that behavior directly.
 | Fresh or recompiled build (new hash) | ✗ nothing to match | ✓ work is unchanged |
 | Renamed / packed binary | ✗ | ✓ |
 | Injected into a signed process (`svchost`) | ✗ (process is signed) | ✓ memory scan; injection hosts are never trust-dampened |
-| CPU-capped to 1–20% | ✗ | ✓ dataset + (Linux) cache-miss fingerprint |
+| CPU-capped to 1–20% | ✗ | ✓ dataset + hardware-counter shape (perf) |
 | Pauses when a monitor opens | ✗ | ✓ the evasion probe |
 | Encrypted pool traffic | ✗ (can't inspect payload) | ✓ port + connection persistence |
 
@@ -70,7 +71,7 @@ desktop and stays quiet on a cloud host; see [Profiles](#profiles-desktop-and-cl
 | **swarm** | Load summed **per executable**, not per process. Twenty copies of one unsigned binary at a quarter core each duck every per-process floor while mining five cores; judged together they don't. Only untrusted executables are grouped, so a browser's renderers are not a swarm, and like cpu/gpu it needs miner-specific corroboration to convict. |
 | **autostart** | Run keys, startup folders, services, scheduled tasks (Windows); cron, systemd units, shell profiles (Linux). Every other signal judges a process that is already running — this is the one that finds a miner *installed but not started*, which is how practically every real cryptojacker survives a reboot. Entries are scored with the same evidence as processes: command-line indicators, a known miner name, a drop location, an unsigned binary. |
 | **cadence** | **Share-submission cadence**: per-connection byte counters sampled every 5 s, looking for one connection that uploads small bursts (64 B to 2 KiB) on a 20-150 s beat, stays quiet in between, and gets little back. That shape survives TLS and port 443, where the port-based network signal sees nothing. It is also what a chat client's keepalive or a telemetry beacon looks like, so it **corroborates only**: a small fixed score (never above the weakest network score), not in the weighted blend, and it convicts only beside resident miner strings, mining arguments or concealment. See [Share-submission cadence](#share-submission-cadence). |
-| **perf** *(Linux)* | Per-process **cache-misses-per-instruction** via user-mode `perf_event_open`. RandomX's random reads across its ~2 GB dataset produce an order-of-magnitude higher miss rate than ordinary compute — a fingerprint of the algorithm visible even when the miner is CPU-capped. Degrades to a no-op where `perf_event_paranoid` forbids it. |
+| **perf** | Per-process **hardware counters**: branches, L3 references and L3 hits per instruction. RandomX runs straight-line JIT code (~50 branches per 1,000 instructions; ordinary programs branch 120–220 times) with heavy L3 traffic that mostly hits, because its 2 MiB scratchpad lives in L3. These are ratios over the instructions the process ran, so a CPU cap does not change them. Measured against the RandomX reference implementation: [bench/pmu_calibration.md](bench/pmu_calibration.md). Linux reads them with `perf_event_open`; Windows with an ETW kernel trace (Administrator, no driver). Corroborates only. |
 
 Alongside the per-process signals, a **hidden-compute** banner flags work the
 process list can't explain: a persistent gap between system-wide CPU and the sum
@@ -761,17 +762,24 @@ the GUI stuck showing "Scan error".
 - A miner running *under* a validly-signed interpreter (e.g. a Python/Node
   script) is dampened along with the interpreter; this is the deliberate
   low-false-positive trade (behavioral cpu/gpu/probe signals are never dampened).
-- The hardware-counter (`perf`) signal is **Linux-only** for now — it uses
-  user-mode `perf_event_open`, which has no driver-free equivalent on Windows
-  (the Windows PMU path needs a kernel driver / ETW PMU session and is deferred).
-  On Linux it also requires `/proc/sys/kernel/perf_event_paranoid` ≤ 2 (own
-  processes) or `CAP_PERFMON`/root (other users); otherwise it degrades to off.
-  Counters are opened on every thread of the process and summed (a counter on
-  the PID alone only sees the main thread). The cache-miss thresholds have not
-  yet been validated against a real RandomX miner.
+- The hardware-counter (`perf`) signal needs privileges. On Windows the ETW
+  kernel trace needs Administrator, so it runs in the SYSTEM watcher and an
+  elevated GUI; an unelevated session says so in the event log. A virtual
+  machine without PMU passthrough offers no counters at all. On Linux it needs
+  `/proc/sys/kernel/perf_event_paranoid` ≤ 2 (own processes) or
+  `CAP_PERFMON`/root (other users). Where it is unavailable it reports no
+  data, never clean.
+- The `perf` thresholds come from one Intel machine
+  ([bench/pmu_calibration.md](bench/pmu_calibration.md)). AMD's L3 events are
+  unverified, and the Linux backend has not been run on real hardware yet. The
+  light-mode shape is thin evidence (SHA-256 sits close to it), so it scores
+  lower. The signal convicts only alongside something miner-specific.
+  Before this calibration the signal measured cache misses per instruction,
+  and real RandomX turned out to miss *less* than the Windows compositor, so
+  it could never fire on a miner.
 - Remaining sensitivity floor: a miner throttled below the CPU floor with no
-  pool, name, strings, or large dataset **and** on a host where `perf` is
-  unavailable can still slip — the narrow residual case.
+  pool, name, strings, arguments or large dataset can still slip. The `perf`
+  shape notices it but, on its own, does not convict.
 
 ## Testing
 

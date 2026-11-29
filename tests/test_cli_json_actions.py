@@ -61,7 +61,8 @@ def test_one_failed_probe_does_not_end_the_sweep(monkeypatch):
         tried.append(pid)
         if pid == 101:
             raise ValueError("PID 101 is outside the GPU-only scan scope")
-    monkeypatch.setattr(Engine, "deep_probe", probe)
+    monkeypatch.setattr(Engine, "scan_memory", probe)
+    monkeypatch.setattr(Engine, "sample_counters", lambda self, pids: None)
     monkeypatch.setattr(Engine, "deep_scan_targets", lambda self, force=None: [101, 102, 103])
     monkeypatch.setattr(Engine, "scan_once", lambda self, deep=False: [])
     monkeypatch.setattr(Engine, "start_procevents", lambda self: False)

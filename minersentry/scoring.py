@@ -212,21 +212,24 @@ def score_dataset(large_dataset: bool, cfg: Config) -> Signal:
     return Signal("dataset", 0, "no large dataset region")
 
 
-def score_perf(miss_ratio: float | None, cfg: Config) -> Signal:
-    """Score a process's cache-misses-per-1000-instructions (Linux PMU).
+def score_perf(counts: dict | None, cfg: Config) -> Signal:
+    """Score a process's hardware counters against RandomX's shape (pmu.py).
 
-    RandomX is memory-hard — random reads across a ~2 GiB dataset — so it shows
-    an order of magnitude more LLC misses per instruction than ordinary compute.
-    Like cpu/gpu this is kept out of the weighted blend (memory-bound databases
-    also miss a lot); it convicts only in combination (see conviction rules)."""
-    if miss_ratio is None:
+    `counts` holds instructions, cycles, LLC references, LLC misses and
+    branches for one sample window, from perf_event_open (Linux) or an ETW
+    kernel trace (Windows, elevated). Kept out of the weighted blend: it is
+    one machine's calibration, and some HPC code could share the shape. It
+    convicts only alongside something miner-specific (see conviction rules).
+    """
+    from . import pmu
+    shape = pmu.classify(counts, cfg)
+    if shape is None:
         return Signal("perf", 0, "no perf-counter data")
-    detail = f"{miss_ratio:.0f} cache misses / 1k instr"
-    if miss_ratio >= cfg.perf_strong:
-        return Signal("perf", cfg.perf_score_strong, detail + " — memory-hard (RandomX-like)")
-    if miss_ratio >= cfg.perf_moderate:
-        return Signal("perf", cfg.perf_score_moderate, detail + " — elevated")
-    return Signal("perf", 0, detail)
+    if shape.kind == "fast":
+        return Signal("perf", cfg.perf_score_strong, shape.describe())
+    if shape.kind == "light":
+        return Signal("perf", cfg.perf_score_moderate, shape.describe())
+    return Signal("perf", 0, shape.describe())
 
 
 def score_swarm(nprocs: int, cores: float, cfg: Config) -> Signal:
