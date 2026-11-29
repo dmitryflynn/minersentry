@@ -24,7 +24,7 @@ from . import cmdline as cmdline_mod
 from . import containers as containers_mod
 from . import procevents as procevents_mod
 from . import cadence as cadence_mod
-from . import memscan, perfcounters, poolintel, power, tcpstats, trust
+from . import etwpmc, memscan, perfcounters, poolintel, power, tcpstats, trust
 from .audit import AuditLog
 from .config import Config
 from .scoring import (
@@ -253,8 +253,12 @@ class Engine:
         # PIDs holding a RandomX-dataset-sized private allocation (huge memory,
         # any CPU) — always worth a memory scan.
         self._big_mem_pids: set[int] = set()
-        # Per-PID cache-miss-ratio from the Linux PMU (set during deep probes).
-        self._perf_ratio: dict[int, float] = {}
+        # Per-PID hardware-counter totals from the last deep sweep (pmu.py):
+        # perf_event_open on Linux, an ETW kernel trace on Windows (elevated).
+        self._perf_counts: dict[int, dict] = {}
+        # Why the Windows counters are not being read, once known; reported
+        # once rather than on every sweep.
+        self.pmu_status = ""
         # Mining indicators from each PID's arguments. Only the matched labels
         # are kept (never the command line itself: it can hold wallets,
         # passwords and tokens). Arguments don't change for a PID's lifetime,
@@ -301,7 +305,7 @@ class Engine:
         self._mem_cache.pop(pid, None)
         self._last_verdict.pop(pid, None)
         self._meta.pop(pid, None)
-        self._perf_ratio.pop(pid, None)
+        self._perf_counts.pop(pid, None)
         self._cmd_hits.pop(pid, None)
         self._renderers.discard(pid)
         self._container.pop(pid, None)
@@ -476,7 +480,7 @@ class Engine:
             name_sig,
             score_probe(self._probe_drops.get(info.pid, 0.0), cfg),
             score_dataset(large_dataset, cfg),
-            score_perf(self._perf_ratio.get(info.pid), cfg),
+            score_perf(self._perf_counts.get(info.pid), cfg),
             self._cmdline_signal(info.pid),
             score_swarm(*self._swarm.get(info.pid, (0, 0.0)), cfg),
             score_stealth(self._stealth_reasons(info), cfg),
@@ -812,16 +816,72 @@ class Engine:
         now = self._live_ctime(pid)
         return now is not None and abs(now - ctime) <= 0.01
 
+    def sample_counters(self, pids) -> None:
+        """Read the hardware counters of `pids` (pmu.py), best effort.
+
+        Linux counts each PID on its own. Windows takes ONE kernel-trace window
+        covering all of them, because the trace sees every context switch on
+        the machine anyway; per PID it would cost a window each.
+        """
+        pids = [p for p in pids if p != self._self_pid]
+        if not self.cfg.perf_enabled or not pids:
+            return
+        if perfcounters.available():
+            for pid in pids:
+                ctime = self._live_ctime(pid)
+                counts = perfcounters.sample_counts(pid, self.cfg.perf_interval)
+                if counts is not None and self._same_process(pid, ctime):
+                    self._perf_counts[pid] = counts
+            return
+        if not etwpmc.IS_WINDOWS:
+            return
+        if not etwpmc.available():
+            self._pmu_unavailable("hardware counters: not read (needs Administrator, "
+                                  "and a CPU that offers them to ETW)")
+            return
+        ctimes = {pid: self._live_ctime(pid) for pid in pids}
+        sample = etwpmc.sample(lambda: etwpmc.thread_map(pids), self.cfg.pmu_window)
+        if sample.error:
+            self._pmu_unavailable("hardware counters: " + sample.error)
+            return
+        if self.pmu_status:
+            self.pmu_status = ""
+            self.audit.event("hardware counters: reading again")
+        for pid, counts in sample.counts.items():
+            if pid in ctimes and self._same_process(pid, ctimes[pid]):
+                self._perf_counts[pid] = counts
+
+    def _pmu_unavailable(self, why: str) -> None:
+        if why != self.pmu_status:
+            self.pmu_status = why
+            self.audit.event(why)
+
     def deep_probe(self, pid: int) -> memscan.MemScanResult:
-        """Full deep look at one PID: memory fingerprint scan + (Linux) a
-        hardware cache-miss-ratio sample. Used by every deep-scan caller."""
-        r = self.scan_memory(pid)
-        if self.cfg.perf_enabled and perfcounters.available():
-            ctime = self._live_ctime(pid)
-            ratio = perfcounters.sample_miss_ratio(pid, self.cfg.perf_interval)
-            if ratio is not None and self._same_process(pid, ctime):
-                self._perf_ratio[pid] = ratio
+        """Full deep look at one PID: memory fingerprint scan + a hardware
+        counter sample. Sweeps over several PIDs use deep_sweep, which takes
+        one counter window for all of them."""
+        r = self.scan_memory(pid)      # raises first for a PID out of scope
+        self.sample_counters([pid])
         return r
+
+    def deep_sweep(self, pids) -> list[tuple[int, memscan.MemScanResult | None]]:
+        """Deep look at every PID in `pids`: one hardware-counter sample for
+        all of them, then a memory scan of each. One PID failing costs that
+        PID only (its result is None)."""
+        pids = list(pids)
+        try:
+            # --gpu-only: nothing outside the scope is read, counters included.
+            self.sample_counters([p for p in pids
+                                  if not self.gpu_only or p in self.gpu_scope])
+        except Exception as e:  # noqa: BLE001 - counters are best effort
+            self._pmu_unavailable(f"hardware counters: {type(e).__name__}: {e}")
+        out: list[tuple[int, memscan.MemScanResult | None]] = []
+        for pid in pids:
+            try:
+                out.append((pid, self.scan_memory(pid)))
+            except Exception:  # noqa: BLE001
+                out.append((pid, None))
+        return out
 
     # -- one pass -----------------------------------------------------------
     def start_procevents(self) -> bool:
@@ -928,8 +988,7 @@ class Engine:
             self._parent_names = _parent_name_map(procs, self._expected_parent)
 
         if deep:
-            for pid in self.deep_scan_targets():
-                self.deep_probe(pid)
+            self.deep_sweep(self.deep_scan_targets())
 
         # Build the TCP connection map ONCE for the whole pass (one syscall),
         # instead of calling net_connections per process (~1500x faster).
@@ -1059,8 +1118,8 @@ class Engine:
             self._meta.pop(dead, None)
         for dead in set(self._ctime) - live_pids:
             self._ctime.pop(dead, None)
-        for dead in set(self._perf_ratio) - live_pids:
-            self._perf_ratio.pop(dead, None)
+        for dead in set(self._perf_counts) - live_pids:
+            self._perf_counts.pop(dead, None)
         for dead in set(self._cmd_hits) - live_pids:
             self._cmd_hits.pop(dead, None)
         # Without this a dead PID's container outlived it: a leak in the

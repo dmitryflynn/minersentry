@@ -360,9 +360,8 @@ class MinerSentryApp:
                 self.q.put(("deepdone", 0, 0, auto))
                 return
             errors = 0
-            for pid in pids:
-                r = self.engine.deep_probe(pid)
-                if r.error and "OpenProcess" in (r.error or ""):
+            for _pid, r in self.engine.deep_sweep(pids):
+                if r is not None and r.error and "OpenProcess" in r.error:
                     errors += 1
             self.q.put(("deepdone", len(pids), errors, auto))
         except Exception as e:  # noqa: BLE001

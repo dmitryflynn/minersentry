@@ -92,7 +92,7 @@ def test_deep_scope_includes_idle_gpu_and_excludes_forced_cpu_pid(scoped_engine,
     e._conn_seen[(42002, '192.0.2.1', 3333)] = engine_module.time.time()
     assert e.deep_scan_targets(force={42002}) == [42001]
     scanned = []
-    monkeypatch.setattr(e, 'deep_probe', lambda pid: scanned.append(pid) or MemScanResult(pid=pid))
+    monkeypatch.setattr(e, 'scan_memory', lambda pid: scanned.append(pid) or MemScanResult(pid=pid))
     e.scan_once(deep=True)
     assert scanned == [42001]
 
@@ -160,7 +160,7 @@ def test_session_refreshes_scope_before_deep_scan_and_implies_gpu(monkeypatch, s
     sampled = []
     monkeypatch.setattr(gpu, 'sample', lambda: sampled.append(True) or ({}, set(), set()))
     scanned = []
-    monkeypatch.setattr(e, 'deep_probe', lambda pid: scanned.append(pid) or MemScanResult(pid=pid))
+    monkeypatch.setattr(e, 'scan_memory', lambda pid: scanned.append(pid) or MemScanResult(pid=pid))
     _, rows, _ = cli.run_session(4, interval=1, gpu_only=True, force_pids={42001})
     assert scanned == [42002]
     # GPU-only implies sampling. It runs on the engine's own thread now, not

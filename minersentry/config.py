@@ -295,11 +295,11 @@ class Config:
         # RandomX ~2 GiB dataset + resident miner strings is diagnostic even at
         # low CPU — this is what catches a heavily-throttled stealth miner.
         ("dataset", 60, "memory", 60, 82),
-        # Memory-hard cache-miss fingerprint (Linux PMU) + a corroborating
-        # artifact — catches a RandomX miner by its work even when throttled.
-        # perf+dataset needs a STRONG miss rate (a busy DB with a 2 GiB cache
-        # also misses), but even a MODERATE miss rate convicts alongside resident
-        # miner strings or a miner binary name (both miner-specific).
+        # RandomX-shaped counters (few branches, heavy L3 traffic that hits)
+        # + a corroborating artifact: catches a miner by its work even when
+        # throttled. perf+dataset needs the FAST-mode shape (fast mode is what
+        # holds the 2 GiB dataset); the light-mode shape convicts alongside
+        # resident miner strings or a miner binary name (both miner-specific).
         ("perf", 70, "dataset", 60, 85),
         ("perf", 40, "memory", 60, 82),
         ("perf", 40, "name", 70, 85),
@@ -434,13 +434,24 @@ class Config:
     # corroborating signal, let alone convict.
     cmdline_generic_cap: int = 24
 
-    # -- hardware perf-counter signal (Linux, user-mode perf_event_open) ------
+    # -- hardware perf-counter signal (pmu.py) --------------------------------
+    # Linux: user-mode perf_event_open per candidate PID. Windows: one ETW
+    # kernel trace window per deep sweep, Administrator only (etwpmc.py).
+    # Thresholds measured against the RandomX reference implementation and a
+    # benign set; see pmu.py and bench/pmu_calibration.md.
     perf_enabled: bool = True
-    perf_interval: float = 0.3          # seconds to count per candidate PID
-    perf_strong: float = 150.0          # cache misses / 1k instr -> strong
-    perf_moderate: float = 60.0
-    perf_score_strong: int = 75
-    perf_score_moderate: int = 40
+    perf_interval: float = 0.3          # Linux: seconds to count per candidate PID
+    pmu_window: float = 0.5             # Windows: seconds per ETW sample window
+    pmu_min_instructions: int = 2_000_000
+    pmu_fast_branches_min: float = 30.0     # per 1k instructions
+    pmu_fast_branches_max: float = 70.0
+    pmu_fast_llc_hit_min: float = 0.70
+    pmu_fast_llc_refs_min: float = 15.0     # per 1k instructions
+    pmu_light_branches_max: float = 20.0
+    pmu_light_llc_hit_min: float = 0.60
+    pmu_light_llc_refs_min: float = 4.0
+    perf_score_strong: int = 75         # fast-mode shape
+    perf_score_moderate: int = 40       # light-mode shape
 
     # Not settable from any file (bookkeeping, filled in by load()).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
@@ -573,7 +584,8 @@ _NOT_SETTABLE = {"load_warnings"}
 _SCORE_NAMES = {"suspicious_cap", "hard_memory", "hard_name", "hard_probe",
                 "corrob_nonzero_score", "desktop_name_floor"}
 _UNIT_NAMES = {"trusted_dampen", "gpu_window_dampen", "hidden_baseline_alpha",
-               "cadence_small_fraction", "cadence_max_active_fraction"}
+               "cadence_small_fraction", "cadence_max_active_fraction",
+               "pmu_fast_llc_hit_min", "pmu_light_llc_hit_min"}
 
 
 def _is_num(v) -> bool:
