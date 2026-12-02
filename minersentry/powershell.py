@@ -24,6 +24,8 @@ from __future__ import annotations
 import os
 import subprocess
 
+from . import winpaths
+
 # First statement of every script. Setting it before anything is written is
 # what matters; it has no effect on output already produced.
 UTF8_PREAMBLE = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
@@ -63,7 +65,7 @@ def run(script: str, timeout: float,
         full_env = dict(os.environ)
         full_env.update(env)
     proc = subprocess.run(
-        ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+        [winpaths.tool("powershell"), "-NoProfile", "-NonInteractive", "-Command",
          with_utf8_output(script)],
         capture_output=True, timeout=timeout, env=full_env,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

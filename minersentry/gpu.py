@@ -37,6 +37,7 @@ import warnings
 from ctypes import wintypes
 
 from . import powershell
+from . import winpaths
 
 IS_WINDOWS = sys.platform == "win32"
 _PID_RE = re.compile(r"pid_(\d+)_")
@@ -111,7 +112,7 @@ def compute_pids() -> set[int]:
     """
     try:
         result = subprocess.run(
-            ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+            [winpaths.tool("nvidia-smi"), "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
             capture_output=True, text=True, timeout=6.0,
             creationflags=_CREATE_NO_WINDOW if IS_WINDOWS else 0)
     except (OSError, subprocess.SubprocessError) as error:
@@ -148,14 +149,14 @@ def _sample_pdh() -> tuple[dict[int, float], dict[int, float]]:
 
     What the 3D reading means is the caller's decision; see merge_gpu_util.
     """
-    out = _run(["typeperf", r"\GPU Engine(*)\Utilization Percentage", "-sc", "2"],
+    out = _run([winpaths.tool("typeperf"), r"\GPU Engine(*)\Utilization Percentage", "-sc", "2"],
                timeout=20.0)
     return (parse_gpu_engine_counters(out, ("Compute",)),
             parse_gpu_engine_counters(out, ("3D",)))
 
 
 def _sample_nvidia_ctx() -> set[int]:
-    out = _run(["nvidia-smi", "--query-compute-apps=pid,used_gpu_memory",
+    out = _run([winpaths.tool("nvidia-smi"), "--query-compute-apps=pid,used_gpu_memory",
                 "--format=csv,noheader"], timeout=6.0)
     return parse_nvidia_compute_apps(out)
 
@@ -214,7 +215,7 @@ def parse_nvidia_pmon(text: str) -> dict[int, float]:
 
 
 def _sample_linux_nvidia() -> tuple[dict[int, float], set[int], set[int]]:
-    text = _run(["nvidia-smi", "pmon", "-s", "u", "-c", "1"], timeout=8.0)
+    text = _run([winpaths.tool("nvidia-smi"), "pmon", "-s", "u", "-c", "1"], timeout=8.0)
     headers = [line.split()[1:] for line in text.splitlines()
                if line.lstrip().startswith("#")]
     if not any(all(key in header for key in ("gpu", "pid", "type", "sm"))
@@ -248,7 +249,7 @@ def _sample_windows(compute_ctx: set[int]
     this sampler, and so was completely invisible. A miner only had to pick
     the integrated GPU.
     """
-    text = _run(["nvidia-smi", "pmon", "-s", "u", "-c", "1"], timeout=20.0)
+    text = _run([winpaths.tool("nvidia-smi"), "pmon", "-s", "u", "-c", "1"], timeout=20.0)
     nvidia = parse_nvidia_pmon(text) if pmon_is_usable(text) else None
     if nvidia is not None and not other_gpu_present():
         return nvidia, set()

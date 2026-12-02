@@ -29,6 +29,7 @@ import time
 from . import dnscache as dns_mod
 from . import persistence as persist_mod
 from . import powershell
+from . import winpaths
 from . import tray as tray_mod
 from .audit import AuditLog
 from .config import Config
@@ -108,7 +109,7 @@ def notify(title: str, body: str, cfg: Config | None = None) -> str:
         except Exception:  # noqa: BLE001
             pass
         try:
-            subprocess.run(["msg", "*", f"{title}: {body}"], timeout=15,
+            subprocess.run([winpaths.tool("msg"), "*", f"{title}: {body}"], timeout=15,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            creationflags=flags)
             return "msg"
@@ -279,10 +280,97 @@ def _run_target() -> list[str]:
     return [sys.executable, "-m", "minersentry.service", "--run"]
 
 
-def schtasks_create_args(task: str = TASK_NAME) -> list[str]:
+# -- where the watcher may be installed from ---------------------------------
+# The watcher runs as SYSTEM / root, so whatever file it starts from has to be
+# one only an administrator can change. `--install` used to register whatever
+# MinerSentry was run from, typically the user's Downloads folder; anything
+# running as that user, a miner included, could then replace the program and
+# run as SYSTEM at the next boot. It also defeated the point of the watcher,
+# "a miner running as you cannot stop it".
+INSTALLED_EXE = "MinerSentry.exe"
+
+
+def installed_exe_path() -> str:
+    """Where the packaged program is copied for the SYSTEM task."""
+    from .config import program_files
+    return os.path.join(program_files(), "MinerSentry", INSTALLED_EXE)
+
+
+def _under(path: str, root: str) -> bool:
+    try:
+        real = os.path.normcase(os.path.realpath(path))
+        base = os.path.normcase(os.path.realpath(root))
+        return os.path.commonpath([real, base]) == base
+    except ValueError:
+        return False
+
+
+def posix_path_is_root_only(path: str) -> str:
+    """"" if `path` and every directory above it are root-owned and not
+    group- or world-writable; otherwise why not. Linux / Unix only."""
+    real = os.path.realpath(path)
+    current = real
+    while True:
+        try:
+            st = os.stat(current)
+        except OSError as e:
+            return f"{current}: {e}"
+        if st.st_uid != 0:
+            return f"{current} is not owned by root"
+        if st.st_mode & 0o022:
+            return f"{current} is writable by users other than root"
+        parent = os.path.dirname(current)
+        if parent == current:
+            return ""
+        current = parent
+
+
+def unsafe_install_reason() -> str:
+    """Why the code the watcher would run is writable by non-administrators,
+    or "" if it is not. The packaged Windows program is copied into Program
+    Files instead, so it is never refused for this."""
+    package = os.path.dirname(os.path.abspath(__file__))
+    if sys.platform == "win32":
+        if getattr(sys, "frozen", False):
+            return ""
+        from .config import program_files
+        safe = (program_files(), winpaths.windows_dir())
+        for what, path in (("Python", sys.executable), ("the minersentry package", package)):
+            if not any(_under(path, root) for root in safe):
+                return (f"{what} is at {path}, which users can write to. Install "
+                        f"Python and MinerSentry for all users under Program Files, "
+                        f"or use the packaged MinerSentry.exe, which installs itself "
+                        f"there.")
+        return ""
+    for what, path in (("Python", sys.executable), ("the minersentry package", package)):
+        why = posix_path_is_root_only(path)
+        if why:
+            return (f"{what} ({path}) is not root-only: {why}. Install MinerSentry "
+                    f"system-wide (root-owned) before installing the service.")
+    return ""
+
+
+def _copy_into_program_files() -> tuple[str | None, str]:
+    """Copy the running MinerSentry.exe into Program Files. (path, error)."""
+    import shutil
+    dest = installed_exe_path()
+    try:
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if not (os.path.exists(dest) and os.path.samefile(sys.executable, dest)):
+            shutil.copy2(sys.executable, dest)
+    except OSError as e:
+        return None, (f"could not copy MinerSentry into {os.path.dirname(dest)}: {e}. "
+                      f"If the service is running, stop it first "
+                      f"(schtasks /end /tn {TASK_NAME}).")
+    return dest, ""
+
+
+def schtasks_create_args(task: str = TASK_NAME, target_argv: list[str] | None = None
+                         ) -> list[str]:
     """The schtasks command used to install. Pure, so it is unit-tested."""
-    target = " ".join(f'"{a}"' if " " in a else a for a in _run_target())
-    return ["schtasks", "/create", "/tn", task, "/tr", target,
+    argv = target_argv or _run_target()
+    target = " ".join(f'"{a}"' if " " in a else a for a in argv)
+    return [winpaths.tool("schtasks"), "/create", "/tn", task, "/tr", target,
             "/sc", "onstart", "/ru", "SYSTEM", "/rl", "HIGHEST", "/f"]
 
 
@@ -311,16 +399,27 @@ def install() -> tuple[bool, str]:
                        "(Windows) or root (Linux): it runs as SYSTEM/root so a "
                        "miner running as you cannot stop it, and so it can read "
                        "other users' processes.")
+    why = unsafe_install_reason()
+    if why:
+        return False, "Not installed: " + why
     if sys.platform == "win32":
+        target_argv = None
+        where = ""
+        if getattr(sys, "frozen", False):
+            dest, err = _copy_into_program_files()
+            if dest is None:
+                return False, err
+            target_argv = [dest, "--service"]
+            where = f" from {dest}"
         try:
-            r = subprocess.run(schtasks_create_args(), capture_output=True, text=True,
-                               timeout=30)
+            r = subprocess.run(schtasks_create_args(target_argv=target_argv),
+                               capture_output=True, text=True, timeout=30)
         except Exception as e:  # noqa: BLE001
             return False, f"schtasks failed: {type(e).__name__}: {e}"
         if r.returncode != 0:
             return False, f"schtasks failed: {(r.stderr or r.stdout).strip()[:300]}"
         return True, (f"Installed scheduled task '{TASK_NAME}' (runs as SYSTEM at "
-                      f"startup). Start it now with: schtasks /run /tn {TASK_NAME}")
+                      f"startup{where}). Start it now with: schtasks /run /tn {TASK_NAME}")
     path = os.path.join("/etc/systemd/system", SYSTEMD_UNIT)
     try:
         with open(path, "w", encoding="utf-8") as f:
@@ -336,7 +435,7 @@ def uninstall() -> tuple[bool, str]:
         return False, "Removing the background service needs Administrator / root."
     if sys.platform == "win32":
         try:
-            r = subprocess.run(["schtasks", "/delete", "/tn", TASK_NAME, "/f"],
+            r = subprocess.run([winpaths.tool("schtasks"), "/delete", "/tn", TASK_NAME, "/f"],
                                capture_output=True, text=True, timeout=30)
         except Exception as e:  # noqa: BLE001
             return False, f"schtasks failed: {type(e).__name__}: {e}"
@@ -361,7 +460,7 @@ def uninstall() -> tuple[bool, str]:
 def status() -> str:
     if sys.platform == "win32":
         try:
-            r = subprocess.run(["schtasks", "/query", "/tn", TASK_NAME],
+            r = subprocess.run([winpaths.tool("schtasks"), "/query", "/tn", TASK_NAME],
                                capture_output=True, text=True, timeout=20)
             return ("installed" if r.returncode == 0 else "not installed") + \
                 (f" (elevated={is_elevated()})")

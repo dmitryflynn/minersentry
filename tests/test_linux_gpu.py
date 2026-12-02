@@ -46,7 +46,9 @@ def test_linux_calls_pmon_and_context_query_not_typeperf():
         calls.append(args)
         return PMON if 'pmon' in args else '22066, 512\n7777, 128\n'
 
+    from minersentry import winpaths
     with patch.object(sys, 'platform', 'linux'), patch.object(gpu, 'IS_WINDOWS', False), \
+         patch.object(winpaths, 'IS_WINDOWS', False), \
          patch.object(gpu, '_run', side_effect=run):
         assert gpu.sample() == ({22066: 97.0, 8888: 0.0}, set(), {22066, 7777})
     assert calls == [

@@ -67,7 +67,8 @@ def test_run_decodes_bytes_and_passes_env(monkeypatch):
     monkeypatch.setattr(powershell.subprocess, "run", fake_run)
     r = powershell.run("Get-Thing", timeout=5, env={"MS_TEST": "Ünï"})
     assert r.stdout == "Tärget" and isinstance(r.stderr, str)
-    assert seen["args"][:4] == ["powershell", "-NoProfile", "-NonInteractive", "-Command"]
+    assert os.path.basename(seen["args"][0]).lower() in ("powershell", "powershell.exe")
+    assert seen["args"][1:4] == ["-NoProfile", "-NonInteractive", "-Command"]
     assert seen["args"][4] == powershell.with_utf8_output("Get-Thing")
     # bytes come back, so Python's locale decoding never runs
     assert "text" not in seen["kw"] and "encoding" not in seen["kw"]

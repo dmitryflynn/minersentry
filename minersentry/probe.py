@@ -24,6 +24,8 @@ from ctypes import wintypes
 
 import psutil
 
+from . import winpaths
+
 PROBE_WINDOW = 3.0        # seconds the decoy stays alive while we measure
 SETTLE = 1.2              # seconds to let miners react before re-sampling
 _DECOY_LIFETIME = 30      # decoys outlive the measurement; we kill them after
@@ -148,11 +150,14 @@ def _spawn_decoys(names: tuple[str, ...]
     decoys matters more than hiding their parentage, so they are never
     detached and the parent tell is documented instead.
     """
-    tmpdir = tempfile.mkdtemp(prefix=secrets.token_hex(4) + "-")
+    tmpdir = _decoy_dir()
+    if tmpdir is None:
+        return [], None, "could not make a private folder for the decoys"
     creation = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
     if sys.platform == "win32":
-        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
-        sources = [os.path.join(sysroot, "System32", "PING.EXE")]
+        # System32 from the API: a user-level %SystemRoot% would otherwise
+        # choose which program an elevated probe copies and runs.
+        sources = [os.path.join(winpaths.system32(), "PING.EXE")]
         wait_args = ["-n", str(_DECOY_LIFETIME), "127.0.0.1"]
         tool = "ping"
     else:
@@ -206,6 +211,40 @@ def _spawn_decoys(names: tuple[str, ...]
                 return procs, tmpdir, None
     return procs, tmpdir, last_err or _why_not_started(
         procs, src, paths[0] if paths else None, wait_args)
+
+
+def _decoy_dir() -> str | None:
+    """A new folder for the decoy copies that only we can write to.
+
+    The decoys are run, so their folder must not be writable by anything
+    with fewer rights than this process: elevated, a copy in the user's
+    %TEMP% could be swapped between the copy and the launch, and the probe
+    would run the replacement as Administrator. Elevated on Windows the
+    folder goes under the Windows Temp folder, which users cannot list (so
+    cannot find a random name in), and is locked to Administrators and
+    SYSTEM before anything is copied in. Elsewhere mkdtemp's private folder
+    in the user's own temp is enough.
+    """
+    from .quarantine import is_elevated
+    prefix = secrets.token_hex(4) + "-"
+    if not (sys.platform == "win32" and is_elevated()):
+        return tempfile.mkdtemp(prefix=prefix)
+    try:
+        path = tempfile.mkdtemp(prefix=prefix, dir=os.path.join(winpaths.windows_dir(), "Temp"))
+    except OSError:
+        return None
+    try:
+        r = subprocess.run([winpaths.tool("icacls"), path, "/inheritance:r", "/grant:r",
+                            "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-18:(OI)(CI)F"],
+                           capture_output=True, text=True, timeout=30,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        locked = r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        locked = False
+    if not locked:
+        shutil.rmtree(path, ignore_errors=True)
+        return None
+    return path
 
 
 def _launch_variants(tool: str, names: tuple[str, ...]
