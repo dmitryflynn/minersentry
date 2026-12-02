@@ -11,10 +11,12 @@ and the more final options, and every one of them is reversible:
 - **quarantine / restore a binary** — move the file somewhere it cannot be
   launched and record where it came from, so putting it back is one call.
 
-Each action writes a journal entry under %LOCALAPPDATA%\\MinerSentry so an undo
-never depends on remembering what was done. Suspending needs no privileges for
-your own processes; firewall rules and moving a file out of a system directory
-need Administrator, and the functions say so rather than failing obscurely.
+Each action writes a journal entry so an undo never depends on remembering
+what was done: under %LOCALAPPDATA%\\MinerSentry normally, and in an
+admin-only folder when MinerSentry runs elevated (see protected_dir).
+Suspending needs no privileges for your own processes; firewall rules and
+moving a file out of a system directory need Administrator, and the functions
+say so rather than failing obscurely.
 
 Nothing here runs automatically. The GUI asks first, every time.
 """
@@ -23,7 +25,6 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
-import hmac
 import json
 import os
 import shutil
@@ -40,16 +41,6 @@ IS_WINDOWS = sys.platform == "win32"
 FIREWALL_RULE_PREFIX = "MinerSentry block"
 
 
-def journal_path() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "MinerSentry", "actions.jsonl")
-
-
-def quarantine_dir() -> str:
-    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
-    return os.path.join(base, "MinerSentry", "quarantine")
-
-
 @dataclass
 class Result:
     ok: bool
@@ -57,155 +48,152 @@ class Result:
     undo: str = ""          # how to reverse it, in words
 
 
-# -- journal integrity -------------------------------------------------------
-# The journal lives under the user's profile, so anything running as that user
-# can write to it, malware included. Replaying a record is harmless when the
-# replay runs with the same rights as the writer: whatever it does, the writer
-# could have done itself. An ELEVATED replay is different. A forged
-# `remove_task` record carrying a task XML with a SYSTEM principal made an
-# administrator's `--autostart-undo` (which takes the newest record without
-# showing it) create a SYSTEM task: a UAC bypass. So records written by an
-# elevated session are signed with a key only administrators can read, and an
-# elevated session replays only records whose signature checks out.
-_KEY_BYTES = 32
-_key_cache: bytes | None = None
+def _user_dir() -> str:
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    return os.path.join(base, "MinerSentry")
 
 
-def journal_key_path() -> str:
-    """Where the signing key lives: somewhere only an administrator can create
-    files. Not under %ProgramData% (users may create folders there), and the
-    Program Files location comes from HKLM, not the environment (#101)."""
+# -- where an elevated session keeps its records -----------------------------
+# The user's journal and quarantine folder are writable by anything running as
+# that user, malware included. Replaying from them is harmless when the replay
+# runs with the same rights as the writer. An ELEVATED replay is not: a forged
+# `remove_task` record created a SYSTEM task, a forged `block_ip` record made an
+# administrator's block report success without adding a rule, and a quarantined
+# file swapped for an attacker-owned copy was renamed into Program Files with
+# the attacker's permissions still on it. Signing the records (1.0.2) stopped
+# forgery but not reordering, deletion, or the file swap.
+#
+# So an elevated session keeps its own journal and quarantine in a folder only
+# Administrators and SYSTEM can write, and replays nothing else. A copy of each
+# record still goes to the user's journal, so an unelevated window can show
+# what was done; it is never read back with privileges.
+def protected_dir() -> str:
+    """The admin-only folder for an elevated session's journal and quarantine."""
     if IS_WINDOWS:
         from .config import program_files
-        return os.path.join(program_files(), "MinerSentry", "journal.key")
-    return "/var/lib/minersentry/journal.key"
+        return os.path.join(program_files(), "MinerSentry", "state")
+    return "/var/lib/minersentry"
 
 
-def _lock_down(path: str) -> bool:
+def _lock_down(path: str, folder: bool = False) -> bool:
     """Make `path` readable and writable by Administrators and SYSTEM only.
-    By SID, so it works on a non-English install."""
+    By SID, so it works on a non-English install. A folder passes the same
+    grant on to everything created inside it."""
     if IS_WINDOWS:
+        grant = "(OI)(CI)F" if folder else "F"
         try:
             r = subprocess.run([winpaths.tool("icacls"), path, "/inheritance:r", "/grant:r",
-                                "*S-1-5-32-544:F", "*S-1-5-18:F"],
+                                "*S-1-5-32-544:" + grant, "*S-1-5-18:" + grant],
                                capture_output=True, text=True, timeout=30,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         except (OSError, subprocess.SubprocessError):
             return False
         return r.returncode == 0
     try:
-        os.chmod(path, 0o600)
+        os.chmod(path, 0o700 if folder else 0o600)
         return True
     except OSError:
         return False
 
 
-def _posix_key_is_private(path: str) -> bool:
+def _posix_root_only(path: str) -> bool:
     try:
         st = os.stat(path)
-        parent = os.stat(os.path.dirname(path))
     except OSError:
         return False
-    return (st.st_uid == 0 and not st.st_mode & 0o077
-            and parent.st_uid == 0 and not parent.st_mode & 0o022)
+    return st.st_uid == 0 and not st.st_mode & 0o077
 
 
-def _journal_key(create: bool = False) -> bytes | None:
-    """The signing key, or None when this process may not have it.
+_protected_ready: str | None = None
 
-    Only an elevated process reads or creates it. An unelevated one gets None
-    even if the file happens to be readable, so nothing it writes is signed.
+
+def _ensure_protected_dir() -> str | None:
+    """protected_dir(), created and locked, or None if that is not possible.
+
+    Created once per process. Nobody but an administrator can create a folder
+    under Program Files or /var/lib, so it cannot have been planted first.
     """
-    global _key_cache
-    if not is_elevated():
-        return None
-    if _key_cache:
-        return _key_cache
-    path = journal_key_path()
+    global _protected_ready
+    path = protected_dir()
+    if _protected_ready == path:
+        return path
     try:
-        with open(path, "rb") as f:
-            key = f.read()
+        os.makedirs(path, mode=0o700, exist_ok=True)
     except OSError:
-        key = None
-    if key is not None and len(key) == _KEY_BYTES:
-        if IS_WINDOWS:
-            # Re-applied once per process: if the ACL was ever loosened, at
-            # least it stops being readable now.
-            _lock_down(path)
-        elif not _posix_key_is_private(path):
-            return None
-        _key_cache = key
-        return key
-    if not create:
         return None
-    try:
-        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-        if os.path.exists(path):
-            os.remove(path)             # wrong length: unusable, replace it
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL
-                     | getattr(os, "O_BINARY", 0), 0o600)
-        try:
-            # Locked before the key is written, so it is never readable.
-            if not _lock_down(path):
-                raise OSError("could not restrict the key file")
-            key = os.urandom(_KEY_BYTES)
-            if os.write(fd, key) != _KEY_BYTES:
-                raise OSError("short write")
-        finally:
-            os.close(fd)
-    except OSError:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+    if not _lock_down(path, folder=True):
         return None
-    if len(key) != _KEY_BYTES:
+    if not IS_WINDOWS and not _posix_root_only(path):
         return None
-    _key_cache = key
-    return key
+    _protected_ready = path
+    return path
 
 
-def _signature(key: bytes, rec: dict) -> str:
-    body = {k: v for k, v in rec.items() if k != "sig"}
-    blob = json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-    return hmac.new(key, blob.encode("ascii"), hashlib.sha256).hexdigest()
+def _private_base() -> str | None:
+    """Where this process keeps its journal and quarantine: the protected
+    folder when elevated (None if it cannot be made), else the user's own."""
+    if is_elevated():
+        return _ensure_protected_dir()
+    return _user_dir()
 
 
-def is_trusted(rec: dict) -> bool:
-    """Was this record written by an elevated MinerSentry? Only answerable
-    from an elevated process; anywhere else it is False."""
-    sig = rec.get("sig")
-    if not isinstance(sig, str):
-        return False
-    key = _journal_key()
-    return bool(key) and hmac.compare_digest(sig, _signature(key, rec))
+def journal_path() -> str:
+    """The journal this process reads. Elevated: the admin-only one."""
+    base = _private_base()
+    return os.path.join(base, "actions.jsonl") if base else ""
+
+
+def user_journal_path() -> str:
+    return os.path.join(_user_dir(), "actions.jsonl")
+
+
+def quarantine_dir() -> str:
+    """Where this process quarantines files. Elevated: admin-only."""
+    base = _private_base()
+    return os.path.join(base, "quarantine") if base else ""
 
 
 def replay_refusal(rec: dict) -> str:
     """Why an elevated process will not act on this record, or "" if it may.
 
-    An unelevated replay can do nothing the record's writer could not have
-    done itself, so it is always allowed.
+    An elevated process reads only its admin-only journal, and history()
+    marks what came from there. A record from anywhere else is refused. An
+    unelevated replay can do nothing the record's writer could not have done
+    itself, so it is always allowed.
     """
-    if not is_elevated() or is_trusted(rec):
+    if not is_elevated() or rec.get(_PROTECTED) is True:
         return ""
     return ("That record was not written by MinerSentry running as "
             "Administrator, so it is not replayed with Administrator rights: "
-            "anything running as you can write to the actions journal. Undo it "
+            "anything running as you can write to your actions journal. Undo it "
             "from a normal (non-elevated) MinerSentry, or by hand.")
+
+
+# In-memory marker on records read from the protected journal. Never written:
+# history() strips it from anything it reads, so a record cannot claim it.
+_PROTECTED = "_from_protected_journal"
+
+
+def _append(path: str, rec: dict) -> bool:
+    if not path:
+        return False
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+        return True
+    except OSError:
+        return False
 
 
 def _record(action: str, **fields) -> None:
     rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "action": action, **fields}
-    key = _journal_key(create=True)
-    if key:
-        rec["sig"] = _signature(key, rec)
-    try:
-        os.makedirs(os.path.dirname(journal_path()), exist_ok=True)
-        with open(journal_path(), "a", encoding="utf-8") as f:
-            f.write(json.dumps(rec) + "\n")
-    except OSError:
-        pass
+    rec.pop(_PROTECTED, None)
+    own = journal_path()
+    _append(own, rec)
+    mirror = user_journal_path()
+    if own and os.path.normcase(own) != os.path.normcase(mirror):
+        _append(mirror, rec)          # for display only; never replayed elevated
 
 
 def record_action(action: str, **fields) -> None:
@@ -214,15 +202,19 @@ def record_action(action: str, **fields) -> None:
 
 
 def history(limit: int = 50) -> list[dict]:
-    """Recent actions, newest last. Used to offer an undo.
+    """Recent actions from this process's own journal, newest last.
 
     A damaged line costs that line only. A byte that is not UTF-8 used to
     raise out of readlines(), and a line that parsed to something other than
-    an object reached callers that all do `record.get(...)` — either way
-    every undo stopped working.
+    an object reached callers that all do `record.get(...)`; either way every
+    undo stopped working.
     """
+    path = journal_path()
+    if not path:
+        return []
+    protected = is_elevated()
     try:
-        with open(journal_path(), "r", encoding="utf-8", errors="replace") as f:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
             lines = f.readlines()[-limit:]
     except OSError:
         return []
@@ -233,6 +225,9 @@ def history(limit: int = 50) -> list[dict]:
         except ValueError:
             continue
         if isinstance(record, dict):
+            record.pop(_PROTECTED, None)
+            if protected:
+                record[_PROTECTED] = True
             out.append(record)
     return out
 
@@ -411,6 +406,8 @@ def quarantine_file(path: str, kill_first: bool = False,
     if not os.path.isfile(path):
         return Result(False, f"{path} is not a file.")
     target_dir = quarantine_dir()
+    if not target_dir:
+        return Result(False, "Could not prepare the admin-only quarantine folder.")
     dest = _free_name(target_dir, os.path.basename(path))
     if kill_first:
         for p in processes_using(path):
@@ -426,12 +423,17 @@ def quarantine_file(path: str, kill_first: bool = False,
     try:
         digest = _sha256(path)
         os.makedirs(target_dir, exist_ok=True)
-        shutil.move(path, dest)
+        if is_elevated():
+            # A new file, so it takes the locked folder's permissions; a
+            # rename would keep whatever the original had.
+            _copy_then_remove(path, dest)
+        else:
+            shutil.move(path, dest)
     except OSError as e:
         hint = "" if is_elevated() else " Moving a file out of a system directory needs Administrator."
         return Result(False, f"Could not quarantine {path}: {e}.{hint}")
     _record("quarantine_file", original=path, stored=dest, sha256=digest,
-            **({"kind": kind} if kind else {}))
+            original_dir=_real_dir(path), **({"kind": kind} if kind else {}))
     return Result(True, f"Moved {os.path.basename(path)} to the quarantine folder.",
                   undo=f"restore_file({dest!r})")
 
@@ -451,6 +453,29 @@ def _free_name(folder: str, name: str) -> str:
         n += 1
         dest = os.path.join(folder, f"{stamp}-{n}-{name}")
     return dest
+
+
+def _copy_then_remove(src: str, dest: str) -> None:
+    """Copy `src` to a NEW file `dest`, then delete `src`.
+
+    The copy is created by this process, so it gets the permissions of the
+    folder it lands in and this process's owner, never the source's.
+    """
+    shutil.copyfile(src, dest)
+    try:
+        shutil.copystat(src, dest)
+    except OSError:
+        pass
+    try:
+        os.remove(src)
+    except OSError:
+        os.remove(dest)
+        raise
+
+
+def _real_dir(path: str) -> str:
+    """The folder `path` is in, with junctions and links resolved."""
+    return os.path.normcase(os.path.realpath(os.path.dirname(os.path.abspath(path))))
 
 
 def _sha256(path: str) -> str:
@@ -473,11 +498,15 @@ def _inside(path: str, folder: str) -> bool:
 def restore_file(stored: str) -> Result:
     """Put a quarantined binary back where it came from.
 
-    The quarantine folder is under the user's profile, so the file can change
-    while it is held. An elevated restore that put back whatever was there
-    would let anything running as the user plant a binary in System32. The
-    content is checked against the hash taken when it was quarantined, again
-    after it lands, and it is moved back out if they differ.
+    Three checks, because an elevated restore writes somewhere users cannot:
+
+    - The content must match the hash taken when it was quarantined.
+    - The file is COPIED into place, so it takes the destination folder's
+      permissions. A rename kept the stored file's, and an attacker-owned copy
+      of the right bytes stayed attacker-writable in Program Files.
+    - The destination folder must still resolve where it did. A folder the
+      user owns (their Startup folder) could be swapped for a junction into
+      System32, and the restore would have followed it.
     """
     found = None
     for rec in reversed(history(500)):
@@ -498,17 +527,32 @@ def restore_file(stored: str) -> Result:
     if os.path.exists(original):
         return Result(False, f"{original} exists again; not overwriting it.")
     want = found.get("sha256")
+    folder = os.path.dirname(os.path.abspath(original))
+    expected_dir = found.get("original_dir") or os.path.normcase(folder)
     try:
         if want and _sha256(stored) != want:
             return Result(False, f"{os.path.basename(stored)} changed while it was in "
                                  f"quarantine; not putting it back.")
-        os.makedirs(os.path.dirname(original), exist_ok=True)
-        shutil.move(stored, original)
-        if want and _sha256(original) != want:
-            # Swapped between the check and the move.
-            shutil.move(original, stored)
-            return Result(False, f"{os.path.basename(stored)} changed while it was "
-                                 f"being restored; it is back in quarantine.")
+        os.makedirs(folder, exist_ok=True)
+        if _real_dir(original) != expected_dir:
+            return Result(False, f"{folder} now leads somewhere else (a junction or "
+                                 f"link); not putting the file back there.")
+        shutil.copyfile(stored, original)
+        landed_ok = (_real_dir(original) == expected_dir
+                     and (not want or _sha256(original) == want))
+        if not landed_ok:
+            # Swapped while it was being written: take back what was written.
+            try:
+                os.remove(os.path.realpath(original))
+            except OSError:
+                pass
+            return Result(False, f"{os.path.basename(original)} or its folder changed "
+                                 f"while it was being restored; it is still in quarantine.")
+        try:
+            shutil.copystat(stored, original)
+        except OSError:
+            pass
+        os.remove(stored)
     except OSError as e:
         return Result(False, f"Could not restore: {e}")
     _record("restore_file", original=original, stored=stored)

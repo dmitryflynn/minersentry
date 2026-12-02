@@ -31,9 +31,28 @@ from . import winpaths
 UTF8_PREAMBLE = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
 
 
+def module_path_preamble() -> str:
+    """First statement of every script: load modules from system folders only.
+
+    Windows PowerShell puts the user's own `Documents\\WindowsPowerShell\\Modules`
+    first on its module path, and loads a module the first time one of its
+    commands is used. So a module dropped there by anything running as the
+    user, exporting `Get-NetTCPConnection` or `Get-CimInstance`, ran inside
+    every script MinerSentry starts, as Administrator in an elevated window
+    and as SYSTEM in the watcher. `-NoProfile` does not prevent that.
+    Resetting the path before the first command does: modules are looked up
+    when a command is first used, not when PowerShell starts.
+    """
+    from .config import program_files
+    folders = [os.path.join(winpaths.system32(), "WindowsPowerShell", "v1.0", "Modules"),
+               os.path.join(program_files(), "WindowsPowerShell", "Modules")]
+    value = ";".join(folders).replace("'", "''")
+    return f"$env:PSModulePath = '{value}'\n"
+
+
 def with_utf8_output(script: str) -> str:
-    """The script, made to write its output as UTF-8. Pure."""
-    return UTF8_PREAMBLE + script
+    """The script, with system-only modules and UTF-8 output."""
+    return module_path_preamble() + UTF8_PREAMBLE + script
 
 
 def decode(data: bytes | str | None) -> str:

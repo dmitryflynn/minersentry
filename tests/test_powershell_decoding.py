@@ -53,7 +53,11 @@ def test_nothing_decodes_to_empty_text():
 
 def test_the_script_switches_output_to_utf8_before_anything_else():
     script = powershell.with_utf8_output("Get-Thing")
-    assert script.startswith("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8")
+    lines = script.splitlines()
+    # The module-path line comes first (test_powershell_modules); it writes
+    # nothing, so the encoding is still switched before any output.
+    assert lines[0].startswith("$env:PSModulePath = ")
+    assert lines[1] == "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8"
     assert script.endswith("Get-Thing")
 
 

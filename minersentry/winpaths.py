@@ -16,6 +16,7 @@ environment can be overridden per user, and with it every path built on it.
 from __future__ import annotations
 
 import ctypes
+import ntpath
 import os
 import sys
 import tempfile
@@ -46,7 +47,7 @@ def system32() -> str:
 
 def windows_dir() -> str:
     """The Windows directory, from the API rather than the environment."""
-    return _api_dir("GetSystemWindowsDirectoryW", os.path.dirname(_FALLBACK_SYSTEM32))
+    return _api_dir("GetSystemWindowsDirectoryW", ntpath.dirname(_FALLBACK_SYSTEM32))
 
 
 # Where each tool lives under System32. PowerShell is not at the top level.
@@ -82,6 +83,28 @@ def nvidia_smi() -> str:
     return next((c for c in candidates if os.path.isfile(c)), candidates[0])
 
 
+def machine_environ(environ=None) -> dict:
+    """The environment, with the variables that name system folders taken
+    from the machine instead of the user.
+
+    `%SystemRoot%`, `%windir%` and `%ProgramFiles%` can be overridden per
+    user. Expanding a service's `%SystemRoot%\\x.exe` with the user's values
+    pointed the trust check at a file Windows would never run. Elsewhere, and
+    for an explicit `environ` (tests), the mapping is returned unchanged.
+    """
+    env = dict(os.environ if environ is None else environ)
+    if environ is not None or not IS_WINDOWS:
+        return env
+    from .config import program_files
+    machine = {"SystemRoot": windows_dir(), "windir": windows_dir(),
+               "ProgramFiles": program_files()}
+    for key in list(env):
+        if key.lower() in {k.lower() for k in machine}:
+            del env[key]
+    env.update(machine)
+    return env
+
+
 def private_temp_dir() -> str:
     """A folder for temporary files a privileged step will read back.
 
@@ -99,3 +122,42 @@ def private_temp_dir() -> str:
     path = os.path.join(program_files(), "MinerSentry", "tmp")
     os.makedirs(path, exist_ok=True)
     return path
+
+
+# SYSTEM, Administrators, TrustedInstaller
+ADMIN_OWNERS = ("S-1-5-18", "S-1-5-32-544",
+                "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
+
+
+def file_owner_sid(path: str) -> str | None:
+    """The owner of `path` as a SID string ("S-1-5-18"), or None if it cannot
+    be read. Windows only."""
+    if not IS_WINDOWS:
+        return None
+    from ctypes import wintypes
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    adv.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPCWSTR, ctypes.c_int, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    adv.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+    k32.LocalFree.argtypes = [ctypes.c_void_p]
+    SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION = 1, 0x1
+    owner = ctypes.c_void_p()
+    descriptor = ctypes.c_void_p()
+    rc = adv.GetNamedSecurityInfoW(path, SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+                                   ctypes.byref(owner), None, None, None,
+                                   ctypes.byref(descriptor))
+    if rc != 0:
+        return None
+    try:
+        text = wintypes.LPWSTR()
+        if not adv.ConvertSidToStringSidW(owner, ctypes.byref(text)):
+            return None
+        try:
+            return text.value
+        finally:
+            k32.LocalFree(text)
+    finally:
+        k32.LocalFree(descriptor)

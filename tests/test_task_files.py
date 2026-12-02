@@ -81,6 +81,8 @@ def test_a_task_that_cannot_be_saved_is_not_deleted(monkeypatch, journal, tmp_pa
 
 def test_a_hidden_task_is_saved_from_its_file_before_deletion(monkeypatch, journal, tmp_path):
     calls = scheduler(monkeypatch, query_ok=False)
+    from minersentry import winpaths
+    monkeypatch.setattr(winpaths, "file_owner_sid", lambda path: "S-1-5-18")
     task_file = tmp_path / "Updater"
     task_file.write_bytes(b"\xff\xfe" + TASK_XML.encode("utf-16-le"))
     entry = P.PersistEntry(kind="hidden-task", location="\\Evil\\Updater",
@@ -92,3 +94,22 @@ def test_a_hidden_task_is_saved_from_its_file_before_deletion(monkeypatch, journ
     assert [c for c in calls if "/delete" in c]
     record = P.removals()[-1]
     assert "stratum+tcp://p:3333" in record["xml"]
+
+
+def test_a_task_file_a_user_owns_is_not_trusted_as_the_definition(monkeypatch, journal, tmp_path):
+    r"""Anyone can create files in System32\Tasks. A planted file's XML, with
+    a SYSTEM principal in it, would have become what an elevated undo
+    registers."""
+    calls = scheduler(monkeypatch, query_ok=False)
+    from minersentry import winpaths
+    monkeypatch.setattr(winpaths, "file_owner_sid", lambda path: "S-1-5-21-1-2-3-1001")
+    task_file = tmp_path / "Updater"
+    task_file.write_bytes(b"\xff\xfe" + TASK_XML.encode("utf-16-le"))
+    entry = P.PersistEntry(kind="hidden-task", location="\\Evil\\Updater",
+                           name="Updater", command="x", file=str(task_file))
+
+    result = P.remove_entry(entry)
+
+    assert not result.ok and "not owned" in result.message
+    assert not [c for c in calls if "/delete" in c]
+    assert P.removals() == []

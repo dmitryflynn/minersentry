@@ -4,16 +4,17 @@ import pytest
 
 from minersentry import quarantine
 
-TEST_JOURNAL_KEY = b"k" * 32
-
 
 @pytest.fixture(autouse=True)
-def _journal_key_in_memory(monkeypatch):
-    """The real journal key lives in Program Files, and Windows CI runners are
-    elevated: without this, a test that journals anything would create it
-    there. Every test signs with a fixed in-memory key instead; tests of the
-    key handling itself undo this and point it at a temporary folder."""
-    monkeypatch.setattr(quarantine, "_key_cache", None)
-    monkeypatch.setattr(quarantine, "_journal_key",
-                        lambda create=False: TEST_JOURNAL_KEY
-                        if quarantine.is_elevated() else None)
+def _protected_dir_in_tmp(monkeypatch, tmp_path_factory):
+    """An elevated session keeps its journal and quarantine under Program
+    Files, and Windows CI runners are elevated: without this, any test that
+    journals something would write there. Every test gets its own temporary
+    "protected" folder instead, and the lock-down is a no-op (it would lock
+    the test process itself out of a folder it does not own as admin)."""
+    path = tmp_path_factory.mktemp("protected")
+    monkeypatch.setattr(quarantine, "protected_dir", lambda: str(path))
+    monkeypatch.setattr(quarantine, "_protected_ready", None)
+    monkeypatch.setattr(quarantine, "_lock_down", lambda p, folder=False: True)
+    monkeypatch.setattr(quarantine, "_posix_root_only", lambda p: True)
+    return path

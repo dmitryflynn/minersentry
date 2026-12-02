@@ -27,7 +27,8 @@ def reg(monkeypatch, tmp_path):
     monkeypatch.setitem(sys.modules, "winreg", fake)
     monkeypatch.setattr(P, "IS_WINDOWS", True)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    monkeypatch.setenv("SystemRoot", ROOT)
+    from minersentry import winpaths
+    monkeypatch.setattr(winpaths, "windows_dir", lambda: ROOT)
     fake.set("HKLM", WL, "Userinit", STOCK_USERINIT)
     fake.set("HKLM", WL, "Shell", "explorer.exe")
     return fake
