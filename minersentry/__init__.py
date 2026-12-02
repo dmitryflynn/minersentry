@@ -6,5 +6,5 @@ scanner misses them. It also reads the autostart and persistence locations a
 miner uses to come back after a reboot, and the defences it tampers with.
 """
 
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 __app_name__ = "MinerSentry"
