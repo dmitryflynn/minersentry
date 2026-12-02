@@ -69,7 +69,7 @@ _DRIVER_SUBDIRS = (r"System32\drivers", r"System32\DriverStore",
 
 def driver_dirs(system_root: str | None = None) -> tuple[str, ...]:
     """The directories a kernel driver legitimately loads from."""
-    root = system_root or os.environ.get("SystemRoot", r"C:\Windows")
+    root = system_root or winpaths.windows_dir()
     return tuple(ntpath.join(root, sub) for sub in _DRIVER_SUBDIRS)
 
 
@@ -134,7 +134,7 @@ def expand_win_vars(text: str, environ: dict | None = None) -> str:
     stands rather than becoming an empty string, so a path never silently
     collapses to something that happens to exist.
     """
-    env = os.environ if environ is None else environ
+    env = winpaths.machine_environ(environ)
     lowered = {k.lower(): v for k, v in env.items()}
 
     def replace(match: "re.Match[str]") -> str:
@@ -174,8 +174,8 @@ def resolve_image_path(command: str, system_root: str | None = None,
     s = (command or "").strip()
     if not s:
         return ""
-    env = os.environ if environ is None else environ
-    root = system_root or env.get("SystemRoot") or r"C:\Windows"
+    env = winpaths.machine_environ(environ)
+    root = system_root or env.get("SystemRoot") or winpaths.windows_dir()
 
     quote = ""
     if s[0] in "\"'":
@@ -648,7 +648,7 @@ def parse_task_xml(text: str, path: str, visible: bool,
 
 
 def tasks_root() -> str:
-    return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "Tasks")
+    return os.path.join(winpaths.system32(), "Tasks")
 
 
 def listed_task_names(tasks: list[PersistEntry]) -> set[str]:
@@ -778,7 +778,7 @@ def winlogon_default(value_name: str, system_root: str | None = None) -> str:
     if not found:
         return ""
     if found[0]:
-        root = system_root or os.environ.get("SystemRoot", r"C:\Windows")
+        root = system_root or winpaths.windows_dir()
         return ntpath.join(root, found[0], found[1]) + ","
     return found[1]
 
@@ -796,7 +796,7 @@ def is_winlogon_default(value_name: str, value: str,
     found = _WINLOGON_DEFAULTS.get(value_name.lower())
     if not found:
         return False
-    root = system_root or os.environ.get("SystemRoot", r"C:\Windows")
+    root = system_root or winpaths.windows_dir()
     subdir, fname = found
     allowed = {fname.lower(),
                ntpath.normcase(ntpath.join(root, subdir, fname)),
@@ -903,7 +903,7 @@ def resolve_system_dll(value: str, isfile=os.path.isfile,
     value = expand_win_vars(value)
     if "\\" in value or "/" in value or (len(value) > 1 and value[1] == ":"):
         return value
-    root = system_root or os.environ.get("SystemRoot", r"C:\Windows")
+    root = system_root or winpaths.windows_dir()
     candidate = ntpath.join(root, "System32", value)
     return candidate if isfile(candidate) else value
 
@@ -1039,7 +1039,7 @@ def parse_ini_scripts(text: str, path: str) -> list[PersistEntry]:
 
 
 def _collect_gpo_scripts() -> list[PersistEntry]:
-    root = os.environ.get("SystemRoot", r"C:\Windows")
+    root = winpaths.windows_dir()
     out: list[PersistEntry] = []
     for who in ("Machine", "User"):
         path = ntpath.join(root, "System32", "GroupPolicy", who, "Scripts",
@@ -1168,7 +1168,7 @@ def swapped_binaries(accessibility: dict[str, str],
 
 
 def _collect_accessibility() -> list[PersistEntry]:
-    root = ntpath.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")
+    root = winpaths.system32()
     shells = {name: file_digest(ntpath.join(root, name))
               for name in _SHELL_BINARIES}
     targets = {name: file_digest(ntpath.join(root, name))
@@ -1710,8 +1710,18 @@ def _remove_task(entry: PersistEntry) -> "quarantine.Result":
         xml = dump.stdout if dump.returncode == 0 else ""
         if "<Task" not in xml and entry.file:
             # The scheduler will not export a task it hides, which is exactly
-            # a hidden-task entry; the definition is still in its file.
-            xml = read_task_file(entry.file)
+            # a hidden-task entry; the definition is still in its file. But
+            # anyone may create files in System32\Tasks, and this XML is what
+            # an elevated undo would register, principal and all. Only a file
+            # the scheduler (SYSTEM) or an administrator owns is trusted.
+            if winpaths.file_owner_sid(entry.file) in winpaths.ADMIN_OWNERS:
+                xml = read_task_file(entry.file)
+            else:
+                return quarantine.Result(
+                    False, f"The task file {entry.file} is not owned by SYSTEM or "
+                           f"Administrators, so its contents cannot be trusted as "
+                           f"the task's definition. It was not deleted; inspect it "
+                           f"and remove it by hand.")
         if "<Task" not in xml:
             # Deleting now would be irreversible while the message and the
             # journal promise an undo.

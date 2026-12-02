@@ -220,8 +220,10 @@ class Watcher:
             self.error = ("no unprivileged process-event source on this "
                           "platform: the netlink proc connector needs root")
             return False
-        script = (_HELPER.replace("{within}", str(POLL_WITHIN))
-                         .replace("{parent}", str(os.getpid())))
+        from . import powershell
+        script = powershell.module_path_preamble() + (
+            _HELPER.replace("{within}", str(POLL_WITHIN))
+                   .replace("{parent}", str(os.getpid())))
         try:
             self._proc = subprocess.Popen(
                 [winpaths.tool("powershell"), "-NoProfile", "-NonInteractive", "-Command", script],

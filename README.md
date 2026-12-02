@@ -605,11 +605,18 @@ is unblocked here.
 
 The journal sits in your profile, so anything running as you can write to it.
 That is harmless for an undo run with your normal rights, since a forged record
-can do nothing its writer couldn't. An undo run as Administrator is different. A
-MinerSentry running elevated signs what it journals, with a key in Program Files
-that only Administrators and SYSTEM can read. An elevated undo replays only
-records whose signature checks out. A quarantined file is hashed when it is
-moved, and it is not put back if it changed while it was held.
+can do nothing its writer couldn't. An undo run as Administrator is different,
+so a MinerSentry running elevated keeps its own journal and quarantine in
+`%ProgramFiles%\MinerSentry\state` (`/var/lib/minersentry` on Linux), which
+only Administrators and SYSTEM can write. It replays nothing else. A copy of
+each record still goes to your journal so a normal window can show it, but it
+is never read back with privileges. That means an elevated window offers to
+undo only what an elevated session did.
+
+Restoring a quarantined file copies it into place, so it takes the permissions
+of the folder it returns to. It is refused if the content no longer matches
+the hash taken when it was quarantined, or if the folder now resolves somewhere
+else, such as a junction into System32.
 
 Autostart removals are verified by execution, not only by unit test. A test
 that monkeypatches `subprocess.run` or `winreg` proves the right command was

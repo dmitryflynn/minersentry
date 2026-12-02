@@ -157,3 +157,32 @@ def test_only_one_counter_sampler_runs_at_a_time():
     t.start()
     t.join()
     assert seen["got"] is True
+
+
+# == system folders inside registry values ==================================
+@pytest.mark.skipif(not WINDOWS, reason="Windows environment")
+def test_a_user_level_systemroot_does_not_redirect_expansion(monkeypatch, tmp_path):
+    r"""`%SystemRoot%\x.exe` in a service or Run value is expanded with the
+    machine's Windows folder, so the trust check looks at the file Windows
+    would actually run."""
+    from minersentry import persistence as P
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    monkeypatch.setenv("windir", str(tmp_path))
+    expanded = P.expand_win_vars(r"%SystemRoot%\System32\x.exe")
+    assert expanded.lower().startswith(winpaths.windows_dir().lower())
+    assert str(tmp_path).lower() not in P.resolve_image_path(r"System32\drivers\x.sys").lower()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows environment")
+def test_the_userinit_default_comes_from_the_machine(monkeypatch, tmp_path):
+    from minersentry import persistence as P
+    monkeypatch.setenv("SystemRoot", str(tmp_path))
+    default = P.winlogon_default("Userinit")
+    assert default.lower().startswith(winpaths.windows_dir().lower())
+    assert P.is_winlogon_default(
+        "Userinit", winpaths.windows_dir() + r"\system32\userinit.exe,")
+
+
+def test_explicit_environments_are_left_alone():
+    env = {"SystemRoot": r"D:\Win"}
+    assert winpaths.machine_environ(env) == env

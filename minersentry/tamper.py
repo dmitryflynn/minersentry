@@ -25,6 +25,7 @@ from . import drivers as drivers_mod
 from . import persistence
 from . import powershell
 from . import trust
+from . import winpaths
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -213,7 +214,7 @@ def _read(path: str) -> str:
 
 def _hosts_path() -> str:
     if IS_WINDOWS:
-        return os.path.join(os.environ.get("SystemRoot", r"C:\Windows"),
+        return os.path.join(winpaths.windows_dir(),
                             "System32", "drivers", "etc", "hosts")
     return "/etc/hosts"
 
