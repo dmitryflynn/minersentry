@@ -536,6 +536,16 @@ minersentry-service --status
 minersentry-service --uninstall
 ```
 
+From the packaged program, the same commands go after `--service`. Install and
+uninstall ask for Administrator through UAC, and the result appears in a
+message box:
+
+```powershell
+MinerSentry.exe --service --install
+MinerSentry.exe --service --status
+MinerSentry.exe --service --uninstall
+```
+
 Installing registers a scheduled task on Windows (`schtasks`, running as
 SYSTEM) or writes a systemd unit on Linux (running as root). That buys two
 things: coverage of processes you cannot otherwise read, and the only honest
