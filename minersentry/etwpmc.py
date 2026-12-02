@@ -394,6 +394,22 @@ def sample(tid_to_pid, interval: float = 1.0, wanted=None) -> Sample:
         except Exception:  # noqa: BLE001 - never raise into ProcessTrace
             return
 
+    lock = _MachineLock()
+    if not lock.acquire():
+        return Sample(error="another MinerSentry is reading the counters right now")
+    try:
+        return _run_window(on_event, acc, keys, sources, tid_to_pid, interval)
+    finally:
+        lock.release()
+
+
+# Callbacks whose ProcessTrace thread would not stop. Windows still holds a
+# pointer to each; freeing it would crash the process the next time an event
+# arrived, so they are kept for the life of the process.
+_ORPHANS: list = []
+
+
+def _run_window(on_event, acc, keys, sources, tid_to_pid, interval) -> Sample:
     callback = _CALLBACK(on_event)
     _stop(SESSION_NAME)                  # a session left by a crashed run
     handle = ctypes.c_uint64(0)
@@ -403,14 +419,14 @@ def sample(tid_to_pid, interval: float = 1.0, wanted=None) -> Sample:
         why = "needs Administrator" if rc == _ERROR_ACCESS_DENIED else f"error {rc}"
         return Sample(error=f"could not start the kernel trace: {why}")
     consumer = ctypes.c_uint64(_INVALID_PROCESSTRACE_HANDLE)
+    logfile = None
     worker = None
     try:
-        counters = (wintypes.ULONG * n_counters)(*sources)
+        counters = (wintypes.ULONG * len(sources))(*sources)
         rc = _adv.TraceSetInformation(handle.value, _TracePmcCounterListInfo, counters,
                                       ctypes.sizeof(counters))
         if rc != 0:
-            return Sample(error=f"the counters could not be attached (error {rc})",
-                          sources=sources)
+            return Sample(error=f"the counters could not be attached (error {rc})")
         event = _CLASSIC_EVENT_ID(EventGuid=_GUID.of(THREAD_GUID), Type=CSWITCH_OPCODE)
         rc = _adv.TraceSetInformation(handle.value, _TracePmcEventListInfo,
                                       ctypes.byref(event), ctypes.sizeof(event))
@@ -452,12 +468,56 @@ def sample(tid_to_pid, interval: float = 1.0, wanted=None) -> Sample:
             _adv.CloseTrace(consumer.value)
         if worker is not None:
             worker.join(timeout=5)
+    if worker is not None and worker.is_alive():
+        # Still delivering events: its totals are being written as we would
+        # read them, and the callback must outlive this function.
+        _ORPHANS.append((callback, logfile, consumer, acc))
+        return Sample(error="the trace did not stop in time; this window is discarded")
     if acc.events == 0:
-        return Sample(error="the trace delivered no context switches with counters",
-                      sources=sources)
+        return Sample(error="the trace delivered no context switches with counters")
     counts = {pid: dict(zip(keys, values))
               for pid, values in counts_by_pid(acc.totals, tid_to_pid()).items()}
     return Sample(counts=counts, events=acc.events, interval=interval, keys=keys)
+
+
+class _MachineLock:
+    """One sampler per machine.
+
+    Every window first stops any session left under SESSION_NAME by a crashed
+    run. Without this lock, the SYSTEM watcher and an elevated GUI sampling at
+    the same moment each stopped the other's live trace. A mutex owned by a
+    process that died is handed on (WAIT_ABANDONED), so a crash cannot wedge it.
+    """
+    NAME = "Global\\MinerSentry-PMC"
+
+    def __init__(self) -> None:
+        self._handle = None
+
+    def acquire(self) -> bool:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateMutexW.restype = wintypes.HANDLE
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.WaitForSingleObject.restype = wintypes.DWORD
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        handle = k32.CreateMutexW(None, False, self.NAME)
+        if not handle:
+            return False
+        state = k32.WaitForSingleObject(handle, 0)
+        if state not in (0x00000000, 0x00000080):      # OBJECT_0, ABANDONED
+            k32.CloseHandle(wintypes.HANDLE(handle))
+            return False
+        self._handle = handle
+        return True
+
+    def release(self) -> None:
+        if self._handle is None:
+            return
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        k32.ReleaseMutex(self._handle)
+        k32.CloseHandle(self._handle)
+        self._handle = None
 
 
 def thread_map(pids) -> dict[int, int]:

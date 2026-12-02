@@ -65,6 +65,7 @@ import time
 from dataclasses import dataclass, field
 
 from . import persistence as persist_mod
+from . import winpaths
 from .config import Config
 
 IS_WINDOWS = sys.platform == "win32"
@@ -223,7 +224,7 @@ class Watcher:
                          .replace("{parent}", str(os.getpid())))
         try:
             self._proc = subprocess.Popen(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                [winpaths.tool("powershell"), "-NoProfile", "-NonInteractive", "-Command", script],
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                 stdin=subprocess.DEVNULL, text=True, bufsize=1,
                 encoding="utf-8", errors="replace",

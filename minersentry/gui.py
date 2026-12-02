@@ -102,7 +102,10 @@ def _relaunch_as_admin() -> bool:
             exe, params = sys.executable, ""
         else:
             exe = sys.executable
-            params = os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py")
+            # Quoted: a profile folder with a space in it (C:\Users\John Doe)
+            # split the path, and the elevated copy never started.
+            params = '"{}"'.format(
+                os.path.join(os.path.dirname(os.path.dirname(__file__)), "main.py"))
         rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", exe, params, None, 1)
         return rc > 32
     except Exception:  # noqa: BLE001

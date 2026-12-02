@@ -2,6 +2,7 @@
 from contextlib import nullcontext
 from types import SimpleNamespace
 
+import os
 import pytest
 
 from minersentry import cli, engine as engine_module, gpu
@@ -19,7 +20,8 @@ def test_compute_scope_distinguishes_successful_empty_list(monkeypatch, stdout, 
         return SimpleNamespace(returncode=0, stdout=stdout, stderr='')
     monkeypatch.setattr(gpu.subprocess, 'run', run)
     assert gpu.compute_pids() == expected
-    assert calls[0][0] == ['nvidia-smi', '--query-compute-apps=pid', '--format=csv,noheader,nounits']
+    assert os.path.basename(calls[0][0][0]).lower() in ('nvidia-smi', 'nvidia-smi.exe')
+    assert calls[0][0][1:] == ['--query-compute-apps=pid', '--format=csv,noheader,nounits']
     assert calls[0][1]['timeout'] == 6.0
 
 

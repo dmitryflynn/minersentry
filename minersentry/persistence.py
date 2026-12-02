@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 
 from . import cmdline as cmdline_mod
 from . import powershell
+from . import winpaths
 from . import quarantine
 from . import trust
 from .config import Config
@@ -1281,7 +1282,7 @@ def parse_schtasks_xml(text: str) -> list[PersistEntry] | None:
 
 def _collect_tasks() -> list[PersistEntry]:
     try:
-        r = subprocess.run(["schtasks", "/query", "/xml"],
+        r = subprocess.run([winpaths.tool("schtasks"), "/query", "/xml"],
                            capture_output=True, text=True, timeout=60,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         if r.returncode == 0:
@@ -1291,7 +1292,7 @@ def _collect_tasks() -> list[PersistEntry]:
     except Exception:  # noqa: BLE001 - fall back to the CSV listing
         pass
     try:
-        r = subprocess.run(["schtasks", "/query", "/fo", "csv", "/v"],
+        r = subprocess.run([winpaths.tool("schtasks"), "/query", "/fo", "csv", "/v"],
                            capture_output=True, text=True, timeout=60,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception:  # noqa: BLE001 - a missing scheduler must not break the scan
@@ -1703,7 +1704,7 @@ def _remove_registry_value(entry: PersistEntry) -> "quarantine.Result":
 def _remove_task(entry: PersistEntry) -> "quarantine.Result":
     name = entry.location if entry.location.startswith("\\") else entry.name
     try:
-        dump = subprocess.run(["schtasks", "/query", "/tn", name, "/xml"],
+        dump = subprocess.run([winpaths.tool("schtasks"), "/query", "/tn", name, "/xml"],
                               capture_output=True, text=True, timeout=30,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
         xml = dump.stdout if dump.returncode == 0 else ""
@@ -1719,7 +1720,7 @@ def _remove_task(entry: PersistEntry) -> "quarantine.Result":
                        f"scheduler would not export it and its file could not "
                        f"be read), so it was not deleted. Run elevated, or "
                        f"delete it by hand after exporting it.")
-        r = subprocess.run(["schtasks", "/delete", "/tn", name, "/f"],
+        r = subprocess.run([winpaths.tool("schtasks"), "/delete", "/tn", name, "/f"],
                            capture_output=True, text=True, timeout=30,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except Exception as e:  # noqa: BLE001
@@ -1821,12 +1822,16 @@ def _undo_removal(record: dict) -> "quarantine.Result":
             if not xml.strip():
                 return quarantine.Result(False, "No XML was captured for that task.")
             import tempfile
+            # Not the user's %TEMP% when elevated: anything running as the
+            # user could swap the XML between this write and schtasks reading
+            # it, and get a SYSTEM task past the journal's signature check.
             with tempfile.NamedTemporaryFile("w", suffix=".xml", delete=False,
-                                             encoding="utf-16") as f:
+                                             encoding="utf-16",
+                                             dir=winpaths.private_temp_dir()) as f:
                 f.write(xml)
                 temp = f.name
             try:
-                r = subprocess.run(["schtasks", "/create", "/tn", record["task"],
+                r = subprocess.run([winpaths.tool("schtasks"), "/create", "/tn", record["task"],
                                     "/xml", temp, "/f"], capture_output=True,
                                    text=True, timeout=30)
             finally:

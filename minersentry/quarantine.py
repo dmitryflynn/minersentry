@@ -34,6 +34,8 @@ from dataclasses import dataclass
 
 import psutil
 
+from . import winpaths
+
 IS_WINDOWS = sys.platform == "win32"
 FIREWALL_RULE_PREFIX = "MinerSentry block"
 
@@ -84,7 +86,7 @@ def _lock_down(path: str) -> bool:
     By SID, so it works on a non-English install."""
     if IS_WINDOWS:
         try:
-            r = subprocess.run(["icacls", path, "/inheritance:r", "/grant:r",
+            r = subprocess.run([winpaths.tool("icacls"), path, "/inheritance:r", "/grant:r",
                                 "*S-1-5-32-544:F", "*S-1-5-18:F"],
                                capture_output=True, text=True, timeout=30,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -339,9 +341,9 @@ def _firewall_args(ip: str, add: bool) -> list[str]:
     rule = f"{FIREWALL_RULE_PREFIX} {ip}"
     if IS_WINDOWS:
         if add:
-            return ["netsh", "advfirewall", "firewall", "add", "rule",
+            return [winpaths.tool("netsh"), "advfirewall", "firewall", "add", "rule",
                     f"name={rule}", "dir=out", "action=block", f"remoteip={ip}"]
-        return ["netsh", "advfirewall", "firewall", "delete", "rule", f"name={rule}"]
+        return [winpaths.tool("netsh"), "advfirewall", "firewall", "delete", "rule", f"name={rule}"]
     # iptables only handles IPv4; an IPv6 address needs ip6tables, which the
     # old code never used, so blocking one always failed on Linux.
     tool = "ip6tables" if ipaddress.ip_address(ip).version == 6 else "iptables"

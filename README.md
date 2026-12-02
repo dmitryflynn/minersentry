@@ -536,11 +536,28 @@ minersentry-service --status
 minersentry-service --uninstall
 ```
 
+From the packaged program, the same commands go after `--service`. Install and
+uninstall ask for Administrator through UAC, and the result appears in a
+message box:
+
+```powershell
+MinerSentry.exe --service --install
+MinerSentry.exe --service --status
+MinerSentry.exe --service --uninstall
+```
+
 Installing registers a scheduled task on Windows (`schtasks`, running as
 SYSTEM) or writes a systemd unit on Linux (running as root). That buys two
 things: coverage of processes you cannot otherwise read, and the only honest
 form of self-protection available — a miner running as you cannot kill a SYSTEM
 service, whereas a user-level watchdog it can kill is theatre.
+
+That only holds if the miner cannot replace the program the service starts. So
+the packaged `MinerSentry.exe` copies itself into
+`%ProgramFiles%\MinerSentry\` when installed and registers that copy, wherever
+you ran it from. A source install is refused if Python or the `minersentry`
+package sits where users can write: under your profile on Windows, or anywhere
+not root-owned on Linux. Install them system-wide first.
 
 While it runs there is a tray icon (Windows, built on `Shell_NotifyIcon`, no
 dependency) with the few things worth doing from there: open the detection log,

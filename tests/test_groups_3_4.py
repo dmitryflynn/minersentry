@@ -288,7 +288,8 @@ def test_live_powershell_reads_the_text_without_running_it():
 
 def test_install_commands_are_well_formed():
     args = service.schtasks_create_args("MS-Test")
-    assert args[:4] == ["schtasks", "/create", "/tn", "MS-Test"]
+    assert os.path.basename(args[0]).lower() in ("schtasks", "schtasks.exe")
+    assert args[1:4] == ["/create", "/tn", "MS-Test"]
     assert "SYSTEM" in args and "/rl" in args and "HIGHEST" in args
     unit = service.systemd_unit("/usr/bin/minersentry-service --run")
     assert "ExecStart=/usr/bin/minersentry-service --run" in unit
