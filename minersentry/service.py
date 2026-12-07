@@ -94,13 +94,16 @@ def in_session_zero() -> bool:
     """
     if sys.platform != "win32":
         return False
-    import ctypes
-    from ctypes import wintypes
-    session = wintypes.DWORD()
-    k32 = ctypes.windll.kernel32
-    if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(session)):
+    try:
+        import ctypes
+        from ctypes import wintypes
+        session = wintypes.DWORD()
+        k32 = ctypes.windll.kernel32
+        if not k32.ProcessIdToSessionId(k32.GetCurrentProcessId(), ctypes.byref(session)):
+            return False
+        return session.value == 0
+    except (AttributeError, OSError):    # not really Windows
         return False
-    return session.value == 0
 
 
 def _message_sessions(title: str, body: str) -> int:

@@ -202,6 +202,7 @@ def state(**data):
     return service.parse_task_state(json.dumps({"found": True, **data}))
 
 
+@pytest.mark.skipif(not WINDOWS, reason="Windows install locations")
 def test_a_good_install():
     s = state(state="Running", execute=EXE, limit="PT0S", noBattery=False, stopBattery=False)
     assert s.installed and s.running and not s.problems and not s.needs_reinstall
@@ -214,6 +215,7 @@ def test_a_1_0_3_install_is_flagged_for_reinstall():
     assert "it does not start on battery power" in s.problems
 
 
+@pytest.mark.skipif(not WINDOWS, reason="Windows install locations")
 def test_a_1_0_1_install_from_downloads_is_flagged():
     s = state(state="Ready", execute=r"C:\Users\x\Downloads\MinerSentry.exe", limit="PT0S")
     assert any("which users can change" in p for p in s.problems)
