@@ -20,6 +20,15 @@ advisory. Releases and downloads are on the
 - **Its alerts reach you.** The watcher runs as SYSTEM in session 0, where a
   toast is accepted and shown to no one. Detections now appear as a message on
   each signed-in user's desktop. (#117)
+- **Only administrators can stop it.** The task's permissions are set
+  explicitly: your account can read whether it's running, and can't end,
+  start, change or delete it. If an administrator ends it, the task repeats
+  every minute and starts it again. (#116)
+- **No duplicates, no leftovers.** Ending the packaged watcher killed only half
+  of it. The other half kept running with nothing tracking it, the next start
+  made a duplicate, and every stop (including a shutdown or reinstall) left
+  about 30 MB in the SYSTEM temp folder. A new watcher now stops any leftover
+  copy and deletes the folders it left. (#116)
 - **Updating and removing it work.** Reinstalling stops the running watcher
   before replacing its program, which used to fail because the file was in use.
   Uninstalling also stops it and deletes the copy in Program Files. The

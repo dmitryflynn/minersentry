@@ -10,6 +10,7 @@ anything real.
 import json
 import os
 import sys
+import time
 import xml.etree.ElementTree as ET
 from types import SimpleNamespace
 
@@ -87,6 +88,8 @@ def fake_windows(monkeypatch, tmp_path):
         return str(private)
     monkeypatch.setattr(service.winpaths, "private_temp_dir", private_dir)
     monkeypatch.setattr(service, "_processes_running", lambda path: [])
+    swept = []
+    monkeypatch.setattr(service, "sweep_unpacked", lambda *a, **k: swept.append(1) or [])
     calls = []
     results = {}
 
@@ -102,7 +105,7 @@ def fake_windows(monkeypatch, tmp_path):
         return results.get(verb, SimpleNamespace(returncode=0, stdout="", stderr=""))
     monkeypatch.setattr(service.subprocess, "run", run)
     return SimpleNamespace(download=download, dest=dest, private=private, calls=calls,
-                           results=results)
+                           results=results, swept=swept)
 
 
 def verbs(calls):
@@ -112,9 +115,11 @@ def verbs(calls):
 def test_install_stops_the_old_watcher_copies_registers_and_starts(fake_windows):
     ok, msg = service.install()
     assert ok, msg
-    assert verbs(fake_windows.calls) == ["/end", "/create", "/run"]
+    assert verbs(fake_windows.calls) == ["/change", "/end", "/create", "/run"]
+    assert fake_windows.calls[0]["args"][-1] == "/disable"   # the repeat can't restart it
     assert fake_windows.dest.read_bytes() == b"new program"
-    created = fake_windows.calls[1]
+    assert fake_windows.swept                                # its unpack folder goes
+    created = fake_windows.calls[2]
     command = parsed(created["xml"]).findtext("t:Actions/t:Exec/t:Command", namespaces=NS)
     assert command == str(fake_windows.dest)
     assert "running now" in msg
@@ -122,7 +127,7 @@ def test_install_stops_the_old_watcher_copies_registers_and_starts(fake_windows)
 
 def test_the_task_definition_is_written_where_only_admins_can_write(fake_windows):
     service.install()
-    created = fake_windows.calls[1]
+    created = fake_windows.calls[2]
     assert created["xml_dir"] == str(fake_windows.private)
     assert os.listdir(fake_windows.private) == []          # and deleted after
 
@@ -139,7 +144,9 @@ def test_a_failed_registration_is_reported(fake_windows):
                                                       stderr="ERROR: Access is denied.")
     ok, msg = service.install()
     assert not ok and "Access is denied" in msg
-    assert "/run" not in verbs(fake_windows.calls)
+    # The old watcher, stopped for the update, is enabled and started again.
+    assert verbs(fake_windows.calls) == ["/change", "/end", "/create", "/change", "/run"]
+    assert fake_windows.calls[3]["args"][-1] == "/enable"
 
 
 def test_installed_but_not_started_says_when_it_will_start(fake_windows):
@@ -154,7 +161,7 @@ def test_uninstall_stops_removes_the_task_and_deletes_the_program(fake_windows):
     fake_windows.dest.write_bytes(b"program")
     ok, msg = service.uninstall()
     assert ok, msg
-    assert verbs(fake_windows.calls) == ["/end", "/delete"]
+    assert verbs(fake_windows.calls) == ["/change", "/end", "/delete"]
     assert not fake_windows.dest.exists()
     assert "Deleted" in msg
 
@@ -298,4 +305,243 @@ def test_only_administrators_and_system_may_change_the_task():
     aces = sddl[3:].strip("()").split(")(")
     full = {a.split(";")[-1] for a in aces if ";FA;" in f";{a.split(';')[2]};"}
     assert full == {"BA", "SY"}
-    assert "A;;FRFX;;;AU" in aces                 # users may only read it
+    assert "A;;FR;;;AU" in aces                   # users may only read it
+
+
+# == a watcher that ends comes back, once ======================================
+def test_the_task_repeats_every_minute_so_an_ended_watcher_comes_back():
+    """Any signed-in user can `schtasks /end` a SYSTEM task whatever its
+    permissions say. The repeating trigger starts it again within a minute,
+    and IgnoreNew makes the repeat a no-op while it runs."""
+    root = parsed(service.task_xml([EXE, "--service"], start="2026-12-06T12:00:00"))
+    t = root.find("t:Triggers/t:TimeTrigger", NS)
+    assert t is not None
+    assert t.findtext("t:Repetition/t:Interval", namespaces=NS) == "PT1M"
+    assert t.find("t:Repetition/t:Duration", NS) is None          # indefinitely
+    assert t.findtext("t:StartBoundary", namespaces=NS) == "2026-12-06T12:00:00"
+    assert t.findtext("t:Enabled", namespaces=NS) == "true"
+    assert root.findtext("t:Settings/t:MultipleInstancesPolicy",
+                         namespaces=NS) == "IgnoreNew"
+    assert root.find("t:Triggers/t:BootTrigger", NS) is not None  # still starts at boot
+
+
+def test_the_start_boundary_defaults_to_now_and_is_well_formed():
+    import re
+    root = parsed(service.task_xml([EXE, "--service"]))
+    start = root.findtext("t:Triggers/t:TimeTrigger/t:StartBoundary", namespaces=NS)
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d", start)
+
+
+class FakeProc:
+    def __init__(self, pid):
+        self.pid = pid
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+
+@pytest.fixture
+def frozen_watcher(monkeypatch):
+    """The packaged watcher in session 0: processes 100 and 101, child 102."""
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service.sys, "frozen", True, raising=False)
+    monkeypatch.setattr(service.sys, "executable", EXE)
+    monkeypatch.setattr(service, "_ancestors", lambda: {100, 101})
+    import psutil
+    monkeypatch.setattr(psutil.Process, "children",
+                        lambda self, recursive=False: [SimpleNamespace(pid=102)])
+    monkeypatch.setattr(psutil, "wait_procs", lambda procs, timeout=None: (procs, []))
+    swept = []
+    monkeypatch.setattr(service, "sweep_unpacked", lambda *a, **k: swept.append(1) or [])
+    return SimpleNamespace(monkeypatch=monkeypatch, swept=swept)
+
+
+def test_an_untracked_watcher_copy_is_stopped(frozen_watcher):
+    """Ending the task kills only the first of the packaged program's two
+    processes. The second kept running, untracked, and the next start made a
+    duplicate. The copy the task just started takes over."""
+    orphan = FakeProc(200)
+    frozen_watcher.monkeypatch.setattr(service, "_processes_running", lambda path: [orphan])
+    frozen_watcher.monkeypatch.setattr(service, "_session_of", lambda pid: 0)
+    assert service.take_over_watcher() == [200]
+    assert orphan.killed and frozen_watcher.swept
+
+
+def test_the_window_or_another_users_copy_is_never_stopped(frozen_watcher):
+    """MinerSentry.exe running in a signed-in session is someone's window."""
+    window = FakeProc(300)
+    frozen_watcher.monkeypatch.setattr(service, "_processes_running", lambda path: [window])
+    frozen_watcher.monkeypatch.setattr(service, "_session_of", lambda pid: 1)
+    assert service.take_over_watcher() == [] and not window.killed
+
+
+def test_this_watchers_own_processes_are_never_stopped(frozen_watcher):
+    mine = [FakeProc(101), FakeProc(102)]                # parent bootloader, own child
+    frozen_watcher.monkeypatch.setattr(service, "_processes_running", lambda path: mine)
+    frozen_watcher.monkeypatch.setattr(service, "_session_of", lambda pid: 0)
+    assert service.take_over_watcher() == []
+    assert not any(p.killed for p in mine)
+
+
+def test_a_source_install_has_nothing_to_take_over(monkeypatch):
+    monkeypatch.setattr(service.sys, "frozen", False, raising=False)
+    monkeypatch.setattr(service, "_processes_running",
+                        lambda path: pytest.fail("a source install is one process"))
+    assert service.take_over_watcher() == []
+
+
+# == folders a stopped watcher unpacked into ===================================
+def unpacked(root, name, marker=True, age=3600):
+    folder = root / name
+    (folder / "minersentry").mkdir(parents=True)
+    (folder / "python313.dll").write_bytes(b"x")
+    if marker:
+        (folder / "minersentry" / "BUNDLE").write_text("MinerSentry")
+    old = time.time() - age
+    os.utime(folder, (old, old))
+    return folder
+
+
+@pytest.fixture
+def temp_root(monkeypatch, tmp_path):
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    monkeypatch.setattr(service.sys, "_MEIPASS", str(tmp_path / "_MEI00001111"),
+                        raising=False)
+    return tmp_path
+
+
+def test_a_leftover_unpack_folder_is_deleted(temp_root):
+    """Every stop of the packaged watcher used to leave about 30 MB in the
+    SYSTEM temp folder. The names are hex in PyInstaller 6."""
+    left = unpacked(temp_root, "_MEI000065ec2")
+    assert service.sweep_unpacked([str(temp_root)]) == [str(left)]
+    assert not left.exists() and not (temp_root / "_MEI000065ec2-stale").exists()
+
+
+def test_only_minersentrys_own_folders_are_swept(temp_root):
+    other = unpacked(temp_root, "_MEI0000abcd1", marker=False)   # another program's
+    named = temp_root / "NotMEI"
+    named.mkdir()
+    assert service.sweep_unpacked([str(temp_root)]) == []
+    assert other.exists() and named.exists()
+
+
+def test_this_processes_own_folder_and_a_fresh_one_are_kept(temp_root):
+    ours = unpacked(temp_root, "_MEI00001111")
+    fresh = unpacked(temp_root, "_MEI00002222", age=0)          # still unpacking
+    assert service.sweep_unpacked([str(temp_root)]) == []
+    assert ours.exists() and fresh.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows file locking")
+def test_a_folder_in_use_is_kept(temp_root):
+    """Windows won't rename a folder while a file in it is open, which is
+    how a running copy's folder is told apart from a leftover."""
+    busy = unpacked(temp_root, "_MEI00003333")
+    with open(busy / "python313.dll", "rb"):
+        assert service.sweep_unpacked([str(temp_root)]) == []
+    assert busy.exists()
+
+
+def test_a_half_deleted_folder_from_an_earlier_sweep_is_finished(temp_root):
+    half = temp_root / "_MEI00004444-stale"
+    (half / "lib").mkdir(parents=True)
+    assert service.sweep_unpacked([str(temp_root)]) == [str(half)]
+    assert not half.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows junctions")
+def test_a_junction_is_never_followed(temp_root, tmp_path_factory):
+    import subprocess
+    target = tmp_path_factory.mktemp("precious")
+    (target / "minersentry").mkdir()
+    (target / "minersentry" / "BUNDLE").write_text("x")
+    (target / "keep.txt").write_text("keep")
+    link = temp_root / "_MEI00005555"
+    subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                   check=True, capture_output=True)
+    service.sweep_unpacked([str(temp_root)], min_age=0)
+    assert (target / "keep.txt").exists()
+
+
+def test_the_bundle_carries_the_marker():
+    """The sweep only recognises folders the spec marks."""
+    here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    assert os.path.isfile(os.path.join(here, "minersentry", "BUNDLE"))
+    with open(os.path.join(here, "MinerSentry.spec"), encoding="utf-8") as f:
+        assert "('minersentry/BUNDLE', 'minersentry')" in f.read()
+
+
+def test_sweeping_is_windows_only(monkeypatch):
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    assert service.sweep_unpacked(["/tmp"]) == []
+
+
+def test_a_folder_from_before_the_marker_is_recognised(temp_root):
+    """Builds before 1.0.4 have no marker: psutil's sources unpacked beside
+    Tk identify them."""
+    old = unpacked(temp_root, "_MEI00006666", marker=False)
+    (old / "psutil").mkdir()
+    (old / "psutil" / "__init__.py").write_text("")
+    (old / "_tkinter.pyd").write_bytes(b"x")
+    os.utime(old, (time.time() - 3600,) * 2)
+    assert service.sweep_unpacked([str(temp_root)]) == [str(old)]
+
+
+# == stopping the watcher cleanly ==============================================
+def test_only_administrators_and_system_may_ask_the_watcher_to_stop():
+    sddl = service.STOP_EVENT_SDDL
+    assert sddl.startswith("D:P")
+    aces = sddl[3:].strip("()").split(")(")
+    assert {a.split(";")[-1] for a in aces} == {"SY", "BA"}
+    assert service.STOP_EVENT.startswith("Global\\")       # needs a privilege to create
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows events")
+def test_a_stop_request_ends_the_watcher_like_ctrl_c(monkeypatch):
+    """Asked to stop, the watcher exits on its own, so the packaged program
+    deletes the folder it unpacked into. Killed, it couldn't."""
+    monkeypatch.setattr(service, "STOP_EVENT", f"Local\\MinerSentryTest{os.getpid()}")
+    # The real event admits only SYSTEM and Administrators; this test isn't either.
+    monkeypatch.setattr(service, "STOP_EVENT_SDDL", service.STOP_EVENT_SDDL + "(A;;GA;;;OW)")
+    exits = []
+    monkeypatch.setattr(service.os, "_exit", lambda code: exits.append(code))
+    assert service.listen_for_stop(grace=0.2)
+    with pytest.raises(KeyboardInterrupt):
+        assert service._ask_watcher_to_stop()
+        for _ in range(100):
+            time.sleep(0.05)
+    for _ in range(100):
+        if exits:
+            break
+        time.sleep(0.05)
+    assert exits == [0]                    # and leaves anyway if it hangs
+
+
+def test_nothing_to_ask_when_no_watcher_listens(monkeypatch):
+    monkeypatch.setattr(service, "STOP_EVENT", f"Local\\MinerSentryNobody{os.getpid()}")
+    assert service._ask_watcher_to_stop() is False
+
+
+def test_a_stop_request_is_windows_only(monkeypatch):
+    monkeypatch.setattr(service.sys, "platform", "linux")
+    assert service.listen_for_stop() is False and service._ask_watcher_to_stop() is False
+
+
+def test_stopping_asks_first_and_kills_only_what_stays(monkeypatch):
+    """A watcher that exits when asked is never killed; the task is
+    disabled before anything else so the repeat can't restart it."""
+    order = []
+    running = [[FakeProc(1), FakeProc(2)]]
+    monkeypatch.setattr(service, "_schtasks", lambda *a, **k: order.append(a[0]))
+    monkeypatch.setattr(service, "_processes_running", lambda path: running[0])
+
+    def ask():
+        order.append("ask")
+        running[0] = []
+        return True
+    monkeypatch.setattr(service, "_ask_watcher_to_stop", ask)
+    monkeypatch.setattr(service, "sweep_unpacked", lambda *a, **k: order.append("sweep") or [])
+    service._stop_watcher(EXE, wait=1)
+    assert order == ["/change", "ask", "/end", "sweep"]

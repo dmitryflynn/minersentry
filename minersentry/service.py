@@ -466,25 +466,126 @@ def _processes_running(path: str) -> list:
     return found
 
 
-def _stop_watcher(path: str | None, wait: float = 8.0) -> None:
-    """End the task's run and any process still running the installed copy,
-    so the program can be replaced or deleted.
+# How an administrator asks the installed watcher to exit cleanly. Only
+# Administrators and SYSTEM may signal it, and creating a Global object
+# takes a privilege ordinary users don't have, so a user can neither stop
+# the watcher this way nor create the event first to squat on it.
+STOP_EVENT = "Global\\MinerSentryWatcherStop"
+STOP_EVENT_SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+_stop_handle = None              # kept open for the life of the watcher
 
-    `schtasks /end` stops the process the task started. The packaged exe is a
-    PyInstaller one-file program, which runs as two processes; whatever is
-    left after a few seconds is ended directly.
+
+def listen_for_stop(grace: float = 10.0) -> bool:
+    """Exit cleanly when an administrator signals `STOP_EVENT`. Returns
+    whether the watcher is listening.
+
+    Killing the packaged watcher leaves the folder it unpacked into: only
+    its first process deletes that, and only after the second exits, and
+    the folder's permissions let no one but SYSTEM remove it later. Asked to
+    stop instead, the watcher exits like Ctrl+C and the folder goes with it.
+    If it hasn't exited after `grace` seconds it leaves at once.
+    """
+    global _stop_handle
+    if sys.platform != "win32":
+        return False
+    import _thread
+    import ctypes
+    import threading
+    from ctypes import wintypes
+
+    class SECURITY_ATTRIBUTES(ctypes.Structure):
+        _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                    ("bInheritHandle", wintypes.BOOL)]
+    try:
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.CreateEventW.restype = wintypes.HANDLE
+        k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL,
+                                     wintypes.LPCWSTR]
+        k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.ResetEvent.argtypes = [wintypes.HANDLE]
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        sd = ctypes.c_void_p()
+        if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                STOP_EVENT_SDDL, 1, ctypes.byref(sd), None):
+            return False
+        sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        handle = k32.CreateEventW(ctypes.byref(sa), True, False, STOP_EVENT)
+        k32.LocalFree(sd)
+        if not handle:
+            return False
+        # The task starts the watcher only when nothing else runs it, so a
+        # request still set is left over from the copy before this one.
+        k32.ResetEvent(handle)
+    except (AttributeError, OSError):
+        return False
+    _stop_handle = handle
+
+    def wait():
+        if k32.WaitForSingleObject(handle, 0xFFFFFFFF) != 0:
+            return
+        _thread.interrupt_main()
+        time.sleep(grace)
+        os._exit(0)
+    threading.Thread(target=wait, name="stop-request", daemon=True).start()
+    return True
+
+
+def _ask_watcher_to_stop() -> bool:
+    """Signal `STOP_EVENT`. False if no watcher is listening (none running,
+    or one from before 1.0.4) or this process may not signal it."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenEventW.restype = wintypes.HANDLE
+        k32.OpenEventW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+        k32.SetEvent.argtypes = [wintypes.HANDLE]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        EVENT_MODIFY_STATE = 0x0002
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE, False, STOP_EVENT)
+        if not handle:
+            return False
+        try:
+            return bool(k32.SetEvent(handle))
+        finally:
+            k32.CloseHandle(handle)
+    except (AttributeError, OSError):
+        return False
+
+
+def _stop_watcher(path: str | None, wait: float = 15.0) -> None:
+    """Stop the watcher so its program can be replaced or deleted.
+
+    The task is disabled first: it repeats every minute, and would otherwise
+    start the watcher again between stopping it and replacing or deleting
+    its program. Registering it again (`/create /f`) enables it.
+
+    The packaged watcher is asked to exit (`listen_for_stop`), so it takes
+    the folder it unpacked into with it. One that doesn't, such as a
+    watcher from before 1.0.4, is ended through Task Scheduler and then
+    killed: the packaged exe runs as two processes and `/end` stops only
+    the first.
     """
     import psutil
     try:
+        _schtasks("/change", "/tn", TASK_NAME, "/disable")
+    except Exception:  # noqa: BLE001 - not installed is the common case
+        pass
+    if path and _processes_running(path) and _ask_watcher_to_stop():
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline and _processes_running(path):
+            time.sleep(0.25)
+    try:
         _schtasks("/end", "/tn", TASK_NAME)
-    except Exception:  # noqa: BLE001 - nothing running is the common case
+    except Exception:  # noqa: BLE001
         pass
     if not path:
         return
-    deadline = time.monotonic() + wait
-    while time.monotonic() < deadline:
-        if not _processes_running(path):
-            return
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline and _processes_running(path):
         time.sleep(0.25)
     left = _processes_running(path)
     for p in left:
@@ -493,6 +594,134 @@ def _stop_watcher(path: str | None, wait: float = 8.0) -> None:
         except Exception:  # noqa: BLE001
             pass
     psutil.wait_procs(left, timeout=5)
+    sweep_unpacked()
+
+
+def _session_of(pid: int) -> int | None:
+    """The Windows session a process runs in, or None if it can't be read."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+        session = wintypes.DWORD()
+        if ctypes.windll.kernel32.ProcessIdToSessionId(pid, ctypes.byref(session)):
+            return session.value
+    except (AttributeError, OSError):
+        pass
+    return None
+
+
+# A file only MinerSentry's packaged program unpacks (see MinerSentry.spec),
+# so a sweep never deletes another program's folder.
+BUNDLE_MARKER = os.path.join("minersentry", "BUNDLE")
+
+
+def _ours(folder: str) -> bool:
+    """Is `folder` an unpack folder of MinerSentry's packaged program? Builds
+    before 1.0.4 carry no marker; they are known by psutil's sources
+    unpacked beside Tk, which the spec has always bundled."""
+    if os.path.isfile(os.path.join(folder, BUNDLE_MARKER)):
+        return True
+    return (os.path.isfile(os.path.join(folder, "psutil", "__init__.py")) and
+            os.path.isfile(os.path.join(folder, "_tkinter.pyd")))
+
+
+def _system_temp_dirs() -> list[str]:
+    """Where the packaged program unpacks when it runs as SYSTEM."""
+    win = winpaths.windows_dir()
+    return [os.path.join(win, "SystemTemp"), os.path.join(win, "Temp")]
+
+
+def sweep_unpacked(roots: list[str] | None = None, min_age: float = 10.0) -> list[str]:
+    """Delete the folders the packaged watcher unpacked into and left behind.
+    Returns the ones deleted.
+
+    The one-file exe unpacks into a _MEI folder in its temp folder, and its
+    first process deletes it when the program exits. Ended from outside (by
+    Task Scheduler, at shutdown, or by a reinstall) that never happens, and
+    every stop left about 30 MB in the SYSTEM temp folder.
+
+    A folder is deleted only if it is MinerSentry's (`_ours`), isn't a
+    link, wasn't just created, isn't this process's own, and can be renamed:
+    Windows refuses to rename a folder while a file in it is open, so a
+    folder a running copy still uses is left alone.
+    """
+    if sys.platform != "win32":
+        return []
+    import re
+    import shutil
+    import stat
+    ours = getattr(sys, "_MEIPASS", "")
+    ours = os.path.normcase(os.path.abspath(ours)) if ours else ""
+    removed = []
+    for root in roots if roots is not None else _system_temp_dirs():
+        try:
+            entries = list(os.scandir(root))
+        except OSError:
+            continue
+        for e in entries:
+            m = re.fullmatch(r"_MEI[0-9A-Fa-f]+(-stale)?", e.name)
+            if not m:
+                continue
+            if os.path.normcase(os.path.abspath(e.path)) == ours:
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISDIR(st.st_mode) or \
+                    getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            if m.group(1):
+                # Renamed by an earlier sweep whose delete didn't finish.
+                doomed = e.path
+            else:
+                if time.time() - st.st_mtime < min_age:
+                    continue
+                if not _ours(e.path):
+                    continue
+                doomed = e.path + "-stale"
+                try:
+                    os.rename(e.path, doomed)
+                except OSError:
+                    continue
+            shutil.rmtree(doomed, ignore_errors=True)
+            removed.append(e.path)
+    return removed
+
+
+def take_over_watcher() -> list[int]:
+    """Stop any other copy of the packaged watcher in session 0, then sweep
+    up unpacked folders left behind. Returns the PIDs it stopped.
+
+    Task Scheduler starts the watcher only when the task has no running
+    instance (IgnoreNew), so another copy running alongside this one is not
+    the task's. Ending the task (an administrator can) kills only the first
+    of the packaged program's two processes: the second kept watching with
+    nothing tracking it, and the next start of the task made a duplicate.
+    The copy the task just started is the one to keep.
+
+    Only the packaged program on Windows: a source install is a single
+    process that `/end` stops outright.
+    """
+    if sys.platform != "win32" or not getattr(sys, "frozen", False):
+        return []
+    import psutil
+    mine = _ancestors()
+    try:
+        mine |= {c.pid for c in psutil.Process().children(recursive=True)}
+    except Exception:  # noqa: BLE001
+        pass
+    others = [p for p in _processes_running(sys.executable)
+              if p.pid not in mine and _session_of(p.pid) == 0]
+    for p in others:
+        try:
+            p.kill()
+        except Exception:  # noqa: BLE001
+            pass
+    if others:
+        psutil.wait_procs(others, timeout=5)
+    sweep_unpacked()
+    return [p.pid for p in others]
 
 
 def _retry(action, attempts: int = 20, delay: float = 0.25):
@@ -524,10 +753,13 @@ def _copy_into_program_files() -> tuple[str | None, str]:
 # Who may do what to the task: Administrators and SYSTEM everything, every
 # signed-in user read it (the window shows whether the watcher is running),
 # nobody else anything. Explicit, so it does not depend on the defaults.
-TASK_SDDL = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FRFX;;;AU)"
+# Read only, not read and execute: with execute, an unelevated `schtasks
+# /end` stopped the watcher. With read only, `/end` reports success and
+# changes nothing, and `/run` is refused (checked on a real install).
+TASK_SDDL = "D:P(A;;FA;;;BA)(A;;FA;;;SY)(A;;FR;;;AU)"
 
 
-def task_xml(target_argv: list[str] | None = None) -> str:
+def task_xml(target_argv: list[str] | None = None, start: str | None = None) -> str:
     """The scheduled task's definition. Pure, so it is unit-tested.
 
     `schtasks /create /sc onstart`, used until 1.0.3, takes the defaults
@@ -536,9 +768,16 @@ def task_xml(target_argv: list[str] | None = None) -> str:
     is unplugged, and it is ended after 72 hours. So on a laptop it often
     never ran, and nothing watched past the third day of uptime. It was also
     never restarted after a crash. This definition sets all of those.
+
+    Besides the boot trigger, a trigger from `start` (the install time)
+    repeats every minute, so a watcher that stopped for any reason that
+    isn't a crash (an administrator ended it, it exited) is back within a
+    minute. While it runs, IgnoreNew makes the repeat a no-op. Users other
+    than administrators can't end or start it at all (`TASK_SDDL`).
     """
     from xml.sax.saxutils import escape
     argv = target_argv or _run_target()
+    start = escape(start or time.strftime("%Y-%m-%dT%H:%M:%S"))
     command = escape(argv[0])
     arguments = escape(subprocess.list2cmdline(argv[1:]))
     return (
@@ -551,6 +790,12 @@ def task_xml(target_argv: list[str] | None = None) -> str:
         '  </RegistrationInfo>\n'
         '  <Triggers>\n'
         '    <BootTrigger><Enabled>true</Enabled></BootTrigger>\n'
+        '    <TimeTrigger>\n'
+        '      <Repetition><Interval>PT1M</Interval>'
+        '<StopAtDurationEnd>false</StopAtDurationEnd></Repetition>\n'
+        f'      <StartBoundary>{start}</StartBoundary>\n'
+        '      <Enabled>true</Enabled>\n'
+        '    </TimeTrigger>\n'
         '  </Triggers>\n'
         '  <Principals>\n'
         '    <Principal id="Author">\n'
@@ -618,6 +863,16 @@ def _create_task(target_argv: list[str] | None) -> tuple[bool, str]:
     return True, ""
 
 
+def _resume_task() -> None:
+    """Undo `_stop_watcher` after a failed install or uninstall, so a
+    working watcher isn't left disabled."""
+    for args in (("/change", "/tn", TASK_NAME, "/enable"), ("/run", "/tn", TASK_NAME)):
+        try:
+            _schtasks(*args)
+        except Exception:  # noqa: BLE001 - nothing was installed
+            pass
+
+
 def install() -> tuple[bool, str]:
     """Install the watcher to start at boot with full privileges, and start
     it. Running it again replaces an older install."""
@@ -638,6 +893,7 @@ def install() -> tuple[bool, str]:
             _stop_watcher(installed_exe_path())
             dest, err = _copy_into_program_files()
             if dest is None:
+                _resume_task()
                 return False, err
             target_argv = [dest, "--service"]
             where = f" from {dest}"
@@ -645,6 +901,7 @@ def install() -> tuple[bool, str]:
             _stop_watcher(None)
         ok, err = _create_task(target_argv)
         if not ok:
+            _resume_task()
             return False, err
         try:
             started = _schtasks("/run", "/tn", TASK_NAME)
@@ -709,12 +966,14 @@ def uninstall() -> tuple[bool, str]:
         try:
             r = _schtasks("/delete", "/tn", TASK_NAME, "/f")
         except Exception as e:  # noqa: BLE001
+            _resume_task()
             return False, f"schtasks failed: {type(e).__name__}: {e}"
         missing = False
         if r.returncode != 0:
             now = watcher_state()
             missing = not now.installed and not now.error
         if r.returncode != 0 and not missing:
+            _resume_task()
             return False, f"schtasks failed: {(r.stderr or r.stdout).strip()[:300]}"
         removed = _remove_installed_program()
         head = ("The background watcher was not installed." if missing
@@ -912,6 +1171,11 @@ def main(argv: list[str] | None = None) -> int:
         print(msg, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
 
+    if in_session_zero():
+        stopped = take_over_watcher()
+        if stopped:
+            print(f"stopped an untracked watcher copy: {stopped}", file=sys.stderr)
+        listen_for_stop()
     cfg = Config.load(args.config)
     for w in cfg.load_warnings:
         print(f"config: {w}", file=sys.stderr)

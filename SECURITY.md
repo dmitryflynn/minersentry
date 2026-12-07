@@ -70,8 +70,9 @@ profile.
   removal and firewall rules are each confirmed, journalled, and reversible.
   Terminate is confirmed too, but it cannot be undone.
 - **The background service runs as SYSTEM or root** so a miner running as you
-  cannot stop it. That is also the honest limit of its self-protection: against
-  something that is already administrator, it has none.
+  cannot kill it, end its scheduled task, or change it. If an administrator
+  ends it, the task starts it again within a minute. Against something that is
+  already administrator it has no protection at all.
 
 ## Known weaknesses
 
