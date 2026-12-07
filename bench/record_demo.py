@@ -106,7 +106,6 @@ def main() -> int:
     shutil.copy2(sys.executable, target)
     with open(target, "ab") as f:
         f.write(b"\x00")            # no valid signature, so no trust dampening
-    miner = None
 
     root = gui.tk.Tk()
     app = gui.MinerSentryApp(root)
@@ -139,9 +138,9 @@ def main() -> int:
         img.save(os.path.join(frames, f"{state['n']:05d}.png"))
         state["n"] += 1
         now = time.monotonic() - state["t0"]
-        nonlocal_miner = state.get("miner")
-        if nonlocal_miner and state["caught"] is None:
-            row = app.rows.get(nonlocal_miner.pid)
+        miner = state.get("miner")
+        if miner and state["caught"] is None:
+            row = app.rows.get(miner.pid)
             if row and row.verdict == "Likely Miner":
                 state["caught"] = now
                 app.tree.selection_set(str(row.pid))
