@@ -287,10 +287,9 @@ def test_live_powershell_reads_the_text_without_running_it():
 
 
 def test_install_commands_are_well_formed():
-    args = service.schtasks_create_args("MS-Test")
-    assert os.path.basename(args[0]).lower() in ("schtasks", "schtasks.exe")
-    assert args[1:4] == ["/create", "/tn", "MS-Test"]
-    assert "SYSTEM" in args and "/rl" in args and "HIGHEST" in args
+    xml = service.task_xml(["C:/Program Files/MinerSentry/MinerSentry.exe", "--service"])
+    assert "<UserId>S-1-5-18</UserId>" in xml and "<BootTrigger>" in xml
+    assert "<RunLevel>HighestAvailable</RunLevel>" in xml
     unit = service.systemd_unit("/usr/bin/minersentry-service --run")
     assert "ExecStart=/usr/bin/minersentry-service --run" in unit
     assert "User=root" in unit and "Restart=always" in unit

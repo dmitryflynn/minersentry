@@ -330,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--restore", metavar="FILE",
                     help="put a quarantined file back; FILE is its original "
                          "path, its file name, or its path in quarantine")
+    ap.add_argument("--check-update", action="store_true",
+                    help="ask GitHub whether a newer release exists or a published "
+                         "security advisory covers this version (exit 0: up to date, "
+                         "1: could not check, 2: update or advisory)")
     ap.add_argument("--json", action="store_true", help="emit JSON instead of a table")
     args = ap.parse_args(argv)
 
@@ -341,6 +345,27 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(message, file=sys.stdout if ok else sys.stderr)
         return 0 if ok else 1
+
+    if args.check_update:
+        from . import updates
+        status = updates.check()
+        if args.json:
+            print(json.dumps(status.as_dict(), indent=2))
+        else:
+            print(status.headline())
+            for a in status.advisories:
+                fixed = f", fixed in {a.fixed_in}" if a.fixed_in else ""
+                print(f"  {a.ghsa_id} ({a.severity}{fixed}): {a.summary}")
+                print(f"    {a.url}")
+            if status.needs_attention:
+                print(f"Download: {status.url}")
+            if status.error and (status.needs_attention or status.latest):
+                print(f"note: {status.error}", file=sys.stderr)
+            for note in status.notes:
+                print(f"note: {note}", file=sys.stderr)
+        if status.needs_attention:
+            return 2
+        return 1 if status.error else 0
 
     if args.blocked:
         rows = quarantine_mod.blocked()

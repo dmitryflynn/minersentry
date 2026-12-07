@@ -102,26 +102,7 @@ def test_an_unsafe_install_never_reaches_schtasks(monkeypatch, tmp_path):
     assert not ok and "users can write to" in msg and ran == []
 
 
-@pytest.mark.skipif(not WINDOWS, reason="Windows install")
-def test_the_packaged_exe_installs_a_copy_under_program_files(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-    download = tmp_path / "Downloads" / "MinerSentry.exe"
-    download.parent.mkdir()
-    download.write_bytes(b"program")
-    dest = tmp_path / "Program Files" / "MinerSentry" / "MinerSentry.exe"
-    monkeypatch.setattr(service, "is_elevated", lambda: True)
-    monkeypatch.setattr(sys, "frozen", True, raising=False)
-    monkeypatch.setattr(sys, "executable", str(download))
-    monkeypatch.setattr(service, "installed_exe_path", lambda: str(dest))
-    ran = []
-    monkeypatch.setattr(service.subprocess, "run",
-                        lambda args, **k: ran.append(args) or SimpleNamespace(returncode=0))
-    ok, msg = service.install()
-    assert ok, msg
-    assert dest.read_bytes() == b"program"
-    target = ran[0][ran[0].index("/tr") + 1]
-    assert str(dest) in target and str(download) not in target
-    assert target.endswith("--service")
+# The packaged-exe install sequence is covered in test_watcher_install.py.
 
 
 @pytest.mark.skipif(WINDOWS, reason="POSIX ownership")

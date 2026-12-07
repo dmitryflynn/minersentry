@@ -18,6 +18,13 @@ is throttled. On Windows this needs Administrator but no driver.
 > autostart entry) or install the background service. Apart from those it writes
 > only its own log and action journal.
 
+![MinerSentry catching the benign test target, run under the name updater.exe: its memory holds miner strings but it stays Clean until sustained CPU corroborates them, then it becomes Likely Miner at 82](docs/demo.gif)
+
+The test target above runs as an unsigned `updater.exe`, so its name proves
+nothing. Resident miner strings alone leave it Clean; a core held busy for 20
+seconds corroborates them. Recorded with `bench/record_demo.py` (sped up
+2.5×).
+
 Catching a RandomX miner **throttled to 1% CPU** (no CPU spike to see, no pool
 connection) — flagged by its 2 GB dataset + resident strings:
 
@@ -333,6 +340,9 @@ appears as `msentry_target.exe` when run with `--unsigned`.)
 - **Undo an action** — one list, newest first, of everything that can be put
   back: autostart removals, quarantined binaries and firewall blocks. Each is
   undone the right way for what it was.
+- **Background watcher** — whether the watcher is installed and running, with
+  buttons to install, update or remove it. See
+  [Background monitoring](#background-monitoring).
 
 The scan controls sit on the top row and the actions on the selected process on
 the row below it.
@@ -344,6 +354,7 @@ Run the engine with no GUI (for scripting, CI, or a quick check):
 ```bash
 python -m minersentry.cli --duration 25            # table of non-idle processes + verdicts
 python -m minersentry.cli --duration 25 --json     # machine-readable summary
+minersentry-scan --check-update                    # newer release, or advisories for this version?
 ```
 
 Scan autostart locations, with or without a process scan:
@@ -536,6 +547,10 @@ minersentry-service --status
 minersentry-service --uninstall
 ```
 
+The easiest way is the **Background watcher** button in the window. It shows
+whether the watcher is installed and running, and installs, updates or removes
+it after one UAC prompt.
+
 From the packaged program, the same commands go after `--service`. Install and
 uninstall ask for Administrator through UAC, and the result appears in a
 message box:
@@ -546,8 +561,8 @@ MinerSentry.exe --service --status
 MinerSentry.exe --service --uninstall
 ```
 
-Installing registers a scheduled task on Windows (`schtasks`, running as
-SYSTEM) or writes a systemd unit on Linux (running as root). That buys two
+Installing registers a scheduled task on Windows (running as SYSTEM) and
+starts it, or writes a systemd unit on Linux (running as root). That buys two
 things: coverage of processes you cannot otherwise read, and the only honest
 form of self-protection available — a miner running as you cannot kill a SYSTEM
 service, whereas a user-level watchdog it can kill is theatre.
@@ -559,19 +574,53 @@ you ran it from. A source install is refused if Python or the `minersentry`
 package sits where users can write: under your profile on Windows, or anywhere
 not root-owned on Linux. Install them system-wide first.
 
-While it runs there is a tray icon (Windows, built on `Shell_NotifyIcon`, no
-dependency) with the few things worth doing from there: open the detection log,
-scan autostart now, stop watching. Run it with `--no-tray` if you would rather
-it stayed invisible.
+The task runs on battery power, is never stopped for running too long, and is
+restarted a minute after a crash. Until 1.0.4 it was created with Windows'
+defaults, which do none of those: on a laptop it often never started, and on
+any machine it stopped on the third day. The window flags an install like that
+and *Reinstall* fixes it. Installing again also updates the watcher to the
+version you are running, and uninstalling stops it and deletes the copy in
+Program Files. The `state` folder beside it is kept, since it holds anything an
+elevated MinerSentry quarantined.
 
-New detections raise a desktop notification — a balloon on the tray icon, else a
-Windows toast, else `msg`; `notify-send` or `wall` on Linux — and always land in
-the detection log. The watcher also re-scans autostart locations periodically,
+Run from a terminal (`--run`), there is a tray icon (Windows, built on
+`Shell_NotifyIcon`, no dependency) with the few things worth doing from there:
+open the detection log, scan autostart now, stop watching. `--no-tray` hides it.
+The installed watcher has none, since it runs in session 0, where nothing can
+reach your desktop.
+
+New detections raise a desktop notification and always land in the detection
+log. The installed watcher shows each one as a message on every signed-in
+user's desktop: a toast sent from session 0 is accepted and shown to no one.
+Run from a terminal it uses a balloon on the tray icon, else a Windows toast,
+else `msg`; on Linux, `notify-send` or `wall`. The installed watcher's log is
+`C:\Windows\System32\config\systemprofile\AppData\Local\MinerSentry\detections.log`,
+readable by administrators. The watcher also re-scans autostart locations periodically,
 and notices if its OWN autostart entry is deleted while it is running, which is
 something worth being told about.
 `notify_min_verdict` chooses the bar (`Likely Miner` by default, or
 `Suspicious`), and `notify_command` runs your own command with the title and
 body instead.
+
+## Update check
+
+The window asks GitHub's public API, a few seconds after it opens and once a
+day after that, whether a newer release exists and whether a published security
+advisory covers the version you are running. If either is true, a banner says
+so. *Details* lists the advisories and opens the download page (from an
+elevated window it copies the link instead, so the browser does not run as
+Administrator).
+
+It only reads. Nothing is downloaded or installed, links are built from the
+repository name and a checked version number rather than taken from the
+answer, and a redirect away from `api.github.com` is refused. The request
+carries your IP address, as any connection does, and `MinerSentry/<version>` as
+its User-Agent. Nothing else. The background watcher never checks.
+
+`"update_check": false` in either config file turns it off. The per-user file
+may turn it off but not back on over the admin file.
+`minersentry-scan --check-update` asks on demand: exit code 0 means up to date,
+1 that the check failed, 2 that there is a newer release or an advisory.
 
 ## Responding to a detection
 
@@ -697,7 +746,7 @@ Two files, deliberately not equal in authority:
 | File | Who can write it | What it may change |
 |---|---|---|
 | `%ProgramFiles%\MinerSentry\config.json` (`/etc/minersentry/config.json`) | Administrator / root only | everything |
-| `%LOCALAPPDATA%\MinerSentry\config.json` (`~/MinerSentry/config.json`) | the logged-in user, and so anything running as them | scan timing within fixed bounds, and never slower than the admin file sets; **adding** miner names and pool ports |
+| `%LOCALAPPDATA%\MinerSentry\config.json` (`~/MinerSentry/config.json`) | the logged-in user, and so anything running as them | scan timing within fixed bounds, and never slower than the admin file sets; **adding** miner names and pool ports; turning the update check off |
 
 Anything running as the user can write the per-user file, malware included. One
 line there used to be enough to switch detection off — raise the verdict
