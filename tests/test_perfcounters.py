@@ -79,9 +79,11 @@ def test_throttling_does_not_hide_it():
     assert abs(full.branches_per_ki - capped.branches_per_ki) < 5
 
 
-def test_randomx_light_mode_is_recognised_at_the_lower_score():
+def test_randomx_light_mode_is_named_but_not_scored():
+    """SHA-256 over a buffer that fits in L3 has the same shape: it matched
+    light mode in the false-positive corpus when it ran alone."""
     s = score_perf(counts(RANDOMX_LIGHT), CFG)
-    assert s.score == CFG.perf_score_moderate and "light mode" in s.detail
+    assert s.score == 0 and "light mode" in s.detail and "not scored" in s.detail
 
 
 @pytest.mark.parametrize("label", BENIGN)
@@ -130,18 +132,10 @@ def test_lone_perf_does_not_convict():
     assert verdict != "Likely Miner"
 
 
-def test_light_shape_plus_memory_strings_convicts():
-    _s, verdict = combine([Signal("perf", CFG.perf_score_moderate, ""),
+def test_fast_shape_plus_memory_strings_convicts():
+    _s, verdict = combine([Signal("perf", CFG.perf_score_strong, ""),
                            Signal("memory", 100, "")], CFG)
     assert verdict == "Likely Miner"
-
-
-def test_light_shape_plus_dataset_alone_does_not_convict():
-    """Light mode does not hold the 2 GiB dataset; the two together are not
-    the coherent picture the fast-mode pair is."""
-    _s, verdict = combine([Signal("perf", CFG.perf_score_moderate, ""),
-                           Signal("dataset", 70, "")], CFG)
-    assert verdict != "Likely Miner"
 
 
 # == the Linux backend ======================================================

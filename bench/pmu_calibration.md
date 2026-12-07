@@ -80,7 +80,7 @@ sits below that.
 | Shape | Branches / 1k | L3 hit rate | L3 refs / 1k | Score |
 |---|---|---|---|---|
 | fast | 30–70 | ≥ 70% | ≥ 15 | `perf_score_strong` (75) |
-| light | ≤ 20 | ≥ 60% | ≥ 4 | `perf_score_moderate` (40) |
+| light | ≤ 20 | ≥ 60% | ≥ 4 | not scored (named in the detail only) |
 
 Fewer than 2,000,000 instructions in the window is "no data", never clean.
 The signal stays out of the weighted blend and convicts only through the
@@ -103,9 +103,11 @@ context switches a second to process).
 - **One machine, one vendor.** AMD reports L3 through different events, and
   the `LLCReference` / `LLCMisses` sources may not exist or may mean something
   else there. Unverified.
-- **The light-mode shape is thin.** One benign workload (SHA-256) sits near it,
-  separated only by its hit rate (38% against 74%). That is why it scores
-  lower.
+- **The light-mode shape is not evidence, so it is not scored.** In this
+  calibration SHA-256 was separated from it only by its hit rate (38% against
+  74%). In the false-positive corpus (2026-12-04, counters live) SHA-256 over a
+  16 MiB buffer ran alone, its buffer stayed in L3, and it matched the
+  light-mode shape. Light mode is still named in the signal's detail.
 - **HPC code could share the fast-mode shape.** Branch-light numeric kernels
   with an L3-sized working set were not in the benign set. This is why the
   signal convicts only alongside something miner-specific.

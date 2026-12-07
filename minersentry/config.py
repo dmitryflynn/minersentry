@@ -297,9 +297,8 @@ class Config:
         ("dataset", 60, "memory", 60, 82),
         # RandomX-shaped counters (few branches, heavy L3 traffic that hits)
         # + a corroborating artifact: catches a miner by its work even when
-        # throttled. perf+dataset needs the FAST-mode shape (fast mode is what
-        # holds the 2 GiB dataset); the light-mode shape convicts alongside
-        # resident miner strings or a miner binary name (both miner-specific).
+        # throttled. Only the fast-mode shape scores (perf_score_strong); the
+        # light-mode shape is not scored because plain hashing matches it.
         ("perf", 70, "dataset", 60, 85),
         ("perf", 40, "memory", 60, 82),
         ("perf", 40, "name", 70, 85),
@@ -451,7 +450,6 @@ class Config:
     pmu_light_llc_hit_min: float = 0.60
     pmu_light_llc_refs_min: float = 4.0
     perf_score_strong: int = 75         # fast-mode shape
-    perf_score_moderate: int = 40       # light-mode shape
 
     # Not settable from any file (bookkeeping, filled in by load()).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)

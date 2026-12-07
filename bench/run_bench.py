@@ -139,11 +139,13 @@ def main() -> int:
     # connection" score can never mature and the stealth-pool profile is
     # measured against a signal that had no chance to fire.
     duration = float(os.environ.get("BENCH_DURATION", "45"))
-    print(f"MinerSentry benchmark — {len(PROFILES)} profiles x {duration:.0f}s each "
-          f"(~{len(PROFILES) * (duration + 3):.0f}s total)…")
+    only = os.environ.get("BENCH_ONLY", "").lower()
+    profiles = [p for p in PROFILES if only in p[0].lower()]
+    print(f"MinerSentry benchmark — {len(profiles)} profiles x {duration:.0f}s each "
+          f"(~{len(profiles) * (duration + 3):.0f}s total)…")
     env = _detector_presence()
     rows = []
-    for label, args, mimics in PROFILES:
+    for label, args, mimics in profiles:
         print(f"  running: {label} …")
         r = run_profile(label, args, duration)
         r["mimics"] = mimics
