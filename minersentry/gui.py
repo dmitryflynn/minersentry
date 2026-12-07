@@ -24,6 +24,8 @@ from . import persistence as persist_mod
 from . import dnscache as dns_mod
 from . import probe as probe_mod
 from . import quarantine as quarantine_mod
+from . import service as service_mod
+from . import updates as updates_mod
 from . import tamper as tamper_mod
 
 
@@ -111,6 +113,80 @@ def _relaunch_as_admin() -> bool:
     except Exception:  # noqa: BLE001
         return False
 
+def _program_and_params(args: list[str]) -> tuple[str, str]:
+    """How to start this MinerSentry again with `args`: the packaged exe
+    itself, or python with main.py when run from source."""
+    import subprocess
+    if getattr(sys, "frozen", False):
+        return sys.executable, subprocess.list2cmdline(args)
+    main_py = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                           "main.py")
+    return sys.executable, subprocess.list2cmdline([main_py, *args])
+
+
+def run_elevated(args: list[str]) -> int | None:
+    """Run MinerSentry with `args` through the UAC prompt and wait for it to
+    finish. Its exit code, or None when it never started (UAC declined)."""
+    from ctypes import wintypes
+
+    class SHELLEXECUTEINFOW(ctypes.Structure):
+        _fields_ = [("cbSize", wintypes.DWORD), ("fMask", wintypes.ULONG),
+                    ("hwnd", wintypes.HWND), ("lpVerb", wintypes.LPCWSTR),
+                    ("lpFile", wintypes.LPCWSTR), ("lpParameters", wintypes.LPCWSTR),
+                    ("lpDirectory", wintypes.LPCWSTR), ("nShow", ctypes.c_int),
+                    ("hInstApp", wintypes.HINSTANCE), ("lpIDList", ctypes.c_void_p),
+                    ("lpClass", wintypes.LPCWSTR), ("hkeyClass", wintypes.HKEY),
+                    ("dwHotKey", wintypes.DWORD), ("hIconOrMonitor", wintypes.HANDLE),
+                    ("hProcess", wintypes.HANDLE)]
+
+    SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOASYNC = 0x40, 0x100
+    shell32 = ctypes.WinDLL("shell32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    shell32.ShellExecuteExW.argtypes = [ctypes.POINTER(SHELLEXECUTEINFOW)]
+    shell32.ShellExecuteExW.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    program, params = _program_and_params(args)
+    from . import winpaths
+    info = SHELLEXECUTEINFOW(cbSize=ctypes.sizeof(SHELLEXECUTEINFOW),
+                             fMask=SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC,
+                             lpVerb="runas", lpFile=program, lpParameters=params,
+                             # Not the current folder: an elevated process
+                             # should not start where user files live.
+                             lpDirectory=winpaths.system32(), nShow=1)
+    if not shell32.ShellExecuteExW(ctypes.byref(info)) or not info.hProcess:
+        return None
+    try:
+        kernel32.WaitForSingleObject(info.hProcess, 0xFFFFFFFF)
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(info.hProcess, ctypes.byref(code)):
+            return 1
+        return int(code.value)
+    finally:
+        kernel32.CloseHandle(info.hProcess)
+
+
+def watcher_text(state) -> tuple[str, str, str]:
+    """(message, colour, install-button label) for a `service.WatcherState`.
+    Pure."""
+    if state.error:
+        return (f"Could not read the scheduled task: {state.error}", AMBER, "Install")
+    if not state.installed:
+        return ("Not installed. MinerSentry only watches while this window is open.",
+                MUTED, "Install")
+    if state.outdated or state.problems:
+        reasons = list(state.problems)
+        if state.outdated:
+            reasons.insert(0, "it runs an older or different MinerSentry than this one")
+        return ("Installed, but " + "; ".join(reasons) + ". Reinstall to fix it.",
+                AMBER, "Reinstall")
+    if state.running:
+        return (f"Installed and running as SYSTEM from {state.command}.", GREEN, "Reinstall")
+    return ("Installed, not running. It starts at the next boot; Reinstall starts it now.",
+            AMBER, "Reinstall")
+
+
 # Palette
 BG = "#0e1116"
 PANEL = "#161b22"
@@ -122,6 +198,9 @@ AMBER = "#d29922"
 RED = "#f85149"
 # Host findings below this are listed in the panel and the log, not bannered.
 BANNER_MIN_SCORE = 40
+# The update check waits until the window is up, then repeats once a day.
+UPDATE_FIRST_DELAY_MS = 5_000
+UPDATE_REPEAT_MS = 24 * 3600 * 1000
 
 class MinerSentryApp:
     def __init__(self, root: tk.Tk) -> None:
@@ -149,6 +228,8 @@ class MinerSentryApp:
         # be resumed later and are not hidden as idle meanwhile.
         self._suspended: dict[int, float | None] = {}
         self.elevated = quarantine_mod.is_elevated()
+        self._watcher_widgets: tuple | None = None
+        self._update_status = None
 
         self._build_ui()
         for w in self.engine.cfg.load_warnings:   # e.g. a tampered per-user config
@@ -156,6 +237,11 @@ class MinerSentryApp:
         self._poll_queue()
         # Kick off an immediate first scan so the table isn't empty.
         self.start_monitor()
+        if self.engine.cfg.update_check:
+            self.root.after(UPDATE_FIRST_DELAY_MS, self._check_updates)
+        # An install from 1.0.3 or earlier stops on battery and after three
+        # days, and one from 1.0.1 runs a program users can change: say so.
+        self.root.after(3_000, self._check_watcher_quietly)
         # Memory-scan candidates on a timer. Without this the memory, dataset and
         # perf signals (the ones that catch a throttled miner) only ever fired
         # if someone clicked "Deep scan".
@@ -207,9 +293,24 @@ class MinerSentryApp:
                       bg="#bb8009", fg="#fff", relief="flat", bd=0, padx=10, pady=3,
                       font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="right", padx=6, pady=3)
 
+        # Update banner (shown only when a newer release or an advisory
+        # covering this version exists).
+        self.update_banner = tk.Frame(self.root, bg="#132c4a")
+        self.update_lbl = tk.Label(self.update_banner, bg="#132c4a", fg="#9ecbff",
+                                   font=("Segoe UI", 9), anchor="w")
+        self.update_lbl.pack(side="left", padx=10, pady=4)
+        tk.Button(self.update_banner, text="\u00d7", command=self._hide_update_banner,
+                  bg="#132c4a", fg="#9ecbff", activebackground="#132c4a", relief="flat",
+                  bd=0, padx=8, font=("Segoe UI", 10, "bold"), cursor="hand2").pack(
+            side="right", padx=(0, 6))
+        tk.Button(self.update_banner, text="Details", command=self._update_details,
+                  bg="#1f6feb", fg="#fff", relief="flat", bd=0, padx=10, pady=3,
+                  font=("Segoe UI", 8, "bold"), cursor="hand2").pack(side="right", padx=6, pady=3)
+
         # Toolbar
         bar = tk.Frame(self.root, bg=BG)
         bar.pack(fill="x", padx=16, pady=(0, 8))
+        self.toolbar = bar
         self.btn_monitor = self._btn(bar, "⏸  Pause monitoring", self.toggle_monitor, ACCENT)
         self.btn_monitor.pack(side="left")
         self._btn(bar, "🔬  Deep scan (memory)", self.request_deep, "#6e40c9").pack(side="left", padx=(8, 0))
@@ -218,6 +319,9 @@ class MinerSentryApp:
             side="left", padx=(8, 0))
         self._btn(bar, "↩  Undo an action", self.undo_removal, "#30363d").pack(
             side="right")
+        self.btn_watcher = self._btn(bar, "◉  Background watcher", self.open_watcher,
+                                     "#30363d")
+        self.btn_watcher.pack(side="right", padx=(0, 8))
 
         # Actions on the selected process sit on their own row. Nine buttons
         # on one row need about 1,400 px and the window opens at 1,120, so
@@ -260,7 +364,9 @@ class MinerSentryApp:
             "verdict": ("Verdict", 104), "signals": ("Signals", 280),
         }
         tree_wrap = tk.Frame(main, bg=PANEL)
-        tree_wrap.pack(side="left", fill="both", expand=True)
+        # Packed after the detail panel: the table asks for about 930 px of
+        # columns, and packed first it took them, leaving the panel 140 px
+        # wide with every line of the explanation wrapped after a word or two.
         self.tree = ttk.Treeview(tree_wrap, columns=cols, show="headings", selectmode="browse")
         for c in cols:
             text, w = headers[c]
@@ -278,13 +384,24 @@ class MinerSentryApp:
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
 
         # Detail panel
-        detail = tk.Frame(main, bg=PANEL, width=320)
+        detail = tk.Frame(main, bg=PANEL, width=340)
         detail.pack(side="right", fill="y", padx=(10, 0))
         detail.pack_propagate(False)
+        tree_wrap.pack(side="left", fill="both", expand=True)
         tk.Label(detail, text="DETAIL", bg=PANEL, fg=MUTED,
                  font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=14, pady=(12, 4))
+        # The event log is packed from the bottom first, so a long detail
+        # can no longer push it out of the window.
+        self.event_text = tk.Text(detail, bg="#0b0e13", fg=MUTED, bd=0, wrap="word",
+                                  font=("Consolas", 8), width=40, height=8,
+                                  highlightthickness=0)
+        self.event_text.pack(side="bottom", fill="x", padx=14, pady=(0, 12))
+        self.event_text.configure(state="disabled")
+        tk.Label(detail, text="EVENTS", bg=PANEL, fg=MUTED,
+                 font=("Segoe UI", 9, "bold")).pack(side="bottom", anchor="w", padx=14,
+                                                    pady=(2, 2))
         self.detail_text = tk.Text(detail, bg=PANEL, fg=FG, bd=0, wrap="word",
-                                   font=("Consolas", 9), width=40, height=30,
+                                   font=("Consolas", 9), width=40, height=12,
                                    highlightthickness=0)
         self.detail_text.pack(fill="both", expand=True, padx=14, pady=(0, 8))
         self.detail_text.insert("1.0", "Select a process to see why it scored "
@@ -294,14 +411,6 @@ class MinerSentryApp:
                                         "alone (CPU or GPU load) never convicts.")
         self.detail_text.configure(state="disabled")
 
-        # Event log (detections + scan events), newest at the bottom.
-        tk.Label(detail, text="EVENTS", bg=PANEL, fg=MUTED,
-                 font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=14, pady=(2, 2))
-        self.event_text = tk.Text(detail, bg="#0b0e13", fg=MUTED, bd=0, wrap="word",
-                                  font=("Consolas", 8), width=40, height=8,
-                                  highlightthickness=0)
-        self.event_text.pack(fill="x", padx=14, pady=(0, 12))
-        self.event_text.configure(state="disabled")
 
         # Status bar
         self.status = tk.Label(self.root, text="Starting…", bg="#0b0e13", fg=MUTED,
@@ -447,6 +556,10 @@ class MinerSentryApp:
                                          item[3] if len(item) > 3 else [])
                 elif kind == "event":
                     self._add_event(item[1])
+                elif kind == "update":
+                    self._show_update(item[1])
+                elif kind == "call":
+                    item[1]()
                 elif kind == "error":
                     self._set_status("Scan error: " + item[1])
                     self._add_event("error: " + item[1])
@@ -1032,6 +1145,180 @@ class MinerSentryApp:
         else:
             messagebox.showerror("Block address", r.message, parent=parent)
         return r.ok
+
+    # -- update check -------------------------------------------------------
+    def _check_updates(self) -> None:
+        self.root.after(UPDATE_REPEAT_MS, self._check_updates)
+        threading.Thread(target=lambda: self.q.put(("update", updates_mod.check())),
+                         daemon=True).start()
+
+    def _show_update(self, status) -> None:
+        self._update_status = status
+        if not status.needs_attention:
+            self._add_event("update check: " + status.headline())
+            return
+        for a in status.advisories:
+            self._add_event(f"security advisory {a.ghsa_id} ({a.severity}): {a.summary}")
+        if status.error:
+            self._add_event("update check: " + status.error)
+        serious = bool(status.advisories)
+        bg, fg = ("#3a1d1d", "#f0a0a0") if serious else ("#132c4a", "#9ecbff")
+        self.update_banner.configure(bg=bg)
+        self.update_lbl.configure(text="  " + status.headline(), bg=bg, fg=fg)
+        for child in self.update_banner.winfo_children():
+            if isinstance(child, tk.Button) and child.cget("text") != "Details":
+                child.configure(bg=bg, fg=fg, activebackground=bg)
+        if not self.update_banner.winfo_manager():
+            self.update_banner.pack(fill="x", padx=16, pady=(0, 6), before=self.toolbar)
+
+    def _hide_update_banner(self) -> None:
+        if self.update_banner.winfo_manager():
+            self.update_banner.pack_forget()
+
+    def _update_details(self) -> None:
+        status = self._update_status
+        if status is None:
+            return
+        lines = [status.headline(), ""]
+        for a in status.advisories:
+            fixed = f", fixed in {a.fixed_in}" if a.fixed_in else ""
+            lines += [f"{a.ghsa_id} ({a.severity}{fixed})", f"  {a.summary}", ""]
+        lines.append(f"Download page: {status.url}")
+        text = "\n".join(lines)
+        if self.elevated:
+            # Not opened from here: a browser started by an elevated window
+            # runs as Administrator too.
+            self.root.clipboard_clear()
+            self.root.clipboard_append(status.url)
+            messagebox.showinfo("Update", text + "\n\nThe link is on the clipboard.")
+            return
+        if messagebox.askyesno("Update", text + "\n\nOpen the download page?"):
+            import webbrowser
+            webbrowser.open(status.url)
+
+    # -- background watcher -------------------------------------------------
+    def _check_watcher_quietly(self) -> None:
+        def work() -> None:
+            state = service_mod.watcher_state()
+
+            def show() -> None:
+                if state.needs_reinstall:
+                    message, _colour, _label = watcher_text(state)
+                    self._add_event("background watcher: " + message)
+                    self.btn_watcher.configure(text="◉  Background watcher (fix)")
+            self.q.put(("call", show))
+        threading.Thread(target=work, daemon=True).start()
+
+    def open_watcher(self) -> None:
+        """Install, update or remove the background watcher from the window.
+
+        It was command-line only (`MinerSentry.exe --service --install`),
+        which most people never find, so most people were protected only
+        while this window was open.
+        """
+        if self._watcher_alive():
+            self._watcher_widgets[0].lift()
+            return
+        win = tk.Toplevel(self.root)
+        win.title("Background watcher")
+        win.configure(bg=BG)
+        win.resizable(False, False)
+        win.transient(self.root)
+        tk.Label(win, text="Background watcher", bg=BG, fg=FG,
+                 font=("Segoe UI Semibold", 13)).pack(anchor="w", padx=16, pady=(14, 4))
+        tk.Label(win, bg=BG, fg=MUTED, font=("Segoe UI", 9), justify="left",
+                 wraplength=470, anchor="w",
+                 text="Keeps detecting after this window is closed. It starts with "
+                      "Windows as SYSTEM, so a miner running under your account cannot "
+                      "stop it, and it can see every user's processes. Detections go "
+                      "to the detection log and raise a notification. Installing or "
+                      "removing it needs Administrator.").pack(anchor="w", padx=16)
+        status = tk.Label(win, bg=BG, fg=MUTED, font=("Segoe UI", 9, "bold"),
+                          justify="left", wraplength=470, anchor="w", text="Checking…")
+        status.pack(anchor="w", fill="x", padx=16, pady=(10, 4))
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=16, pady=(8, 14))
+        install = self._btn(bar, "Install", lambda: self._watcher_action("--install"),
+                            ACCENT)
+        install.pack(side="left")
+        remove = self._btn(bar, "Remove", lambda: self._watcher_action("--uninstall"),
+                           "#30363d")
+        remove.pack(side="left", padx=(8, 0))
+        self._btn(bar, "Close", win.destroy, "#30363d").pack(side="right")
+        self._watcher_widgets = (win, status, install, remove)
+        self._refresh_watcher()
+
+    def _watcher_alive(self) -> bool:
+        return self._watcher_widgets is not None and bool(self._watcher_widgets[0].winfo_exists())
+
+    def _refresh_watcher(self) -> None:
+        if not self._watcher_alive():
+            return
+        _win, status, install, remove = self._watcher_widgets
+        status.configure(text="Checking…", fg=MUTED)
+        install.configure(state="disabled")
+        remove.configure(state="disabled")
+
+        def work() -> None:
+            state = service_mod.watcher_state()
+            self.q.put(("call", lambda: self._render_watcher(state)))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _render_watcher(self, state) -> None:
+        if not self._watcher_alive():
+            return
+        _win, status, install, remove = self._watcher_widgets
+        message, colour, label = watcher_text(state)
+        status.configure(text=message, fg=colour)
+        install.configure(text=label, state="normal")
+        remove.configure(state="normal" if (state.installed or state.error) else "disabled")
+        if not state.needs_reinstall:
+            self.btn_watcher.configure(text="◉  Background watcher")
+
+    def _watcher_action(self, command: str) -> None:
+        if not self._watcher_alive():
+            return
+        win, status, install, remove = self._watcher_widgets
+        if command == "--uninstall" and not messagebox.askyesno(
+                "Background watcher",
+                "Remove the background watcher? MinerSentry will then only watch "
+                "while this window is open.", parent=win):
+            return
+        install.configure(state="disabled")
+        remove.configure(state="disabled")
+        status.configure(text="Working…" if self.elevated else
+                         "Waiting for Administrator approval…", fg=MUTED)
+
+        def work() -> None:
+            if self.elevated:
+                ok, message = (service_mod.install() if command == "--install"
+                               else service_mod.uninstall())
+
+                def done() -> None:
+                    (messagebox.showinfo if ok else messagebox.showerror)(
+                        "Background watcher", message,
+                        parent=win if self._watcher_alive() else self.root)
+                    self._add_event("background watcher: " + message)
+                    self._refresh_watcher()
+            else:
+                code = run_elevated(["--service", command])
+
+                def done() -> None:
+                    if code is None:
+                        messagebox.showinfo(
+                            "Background watcher", "Administrator approval was not "
+                            "given, so nothing changed.",
+                            parent=win if self._watcher_alive() else self.root)
+                    elif not getattr(sys, "frozen", False):
+                        # The packaged program shows its own result; from
+                        # source the elevated run has no window to show it in.
+                        (messagebox.showinfo if code == 0 else messagebox.showerror)(
+                            "Background watcher",
+                            "Done." if code == 0 else f"It failed (exit code {code}).",
+                            parent=win if self._watcher_alive() else self.root)
+                    self._refresh_watcher()
+            self.q.put(("call", done))
+        threading.Thread(target=work, daemon=True).start()
 
     def _set_status(self, text: str) -> None:
         self.status.configure(text="  " + text)

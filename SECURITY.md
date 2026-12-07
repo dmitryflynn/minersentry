@@ -37,14 +37,22 @@ like to hear about new ones as a normal issue.
   discarded, and a test asserts they never reach a label. Pool endpoints are
   the one exception, because the host and port are the actionable part.
 - **Connections, GPU telemetry, autostart entries**: metadata only.
-- **Nothing leaves the machine.** There is no telemetry, no update check and no
-  network call other than resolving the bundled pool domains through DNS, which
-  `pool_intel_enabled: false` turns off.
+- **Two kinds of network call, both optional.** Resolving the bundled pool
+  domains through DNS (`pool_intel_enabled: false` turns it off), and the
+  window's update check: a daily read of this repository's latest release and
+  published security advisories from `api.github.com`, which sends nothing but
+  the request itself and `MinerSentry/<version>` as the User-Agent
+  (`update_check: false` turns it off; `--check-update` asks on demand).
+  Nothing is downloaded, there is no telemetry, and the background watcher
+  never checks for updates.
 
 Everything persistent lives under `%LOCALAPPDATA%\MinerSentry` (`~` on Linux):
 `detections.log` (rotated at 5 MiB), `actions.jsonl` (what a response action
 did, so it can be undone) and the `quarantine` folder. All three are safe to
-delete.
+delete. An elevated session keeps its own `actions.jsonl` and quarantine in
+`%ProgramFiles%\MinerSentry\state` (`/var/lib/minersentry`), which only
+administrators can open, and the installed watcher logs under the SYSTEM
+profile.
 
 ## Trust boundaries
 
@@ -62,8 +70,9 @@ delete.
   removal and firewall rules are each confirmed, journalled, and reversible.
   Terminate is confirmed too, but it cannot be undone.
 - **The background service runs as SYSTEM or root** so a miner running as you
-  cannot stop it. That is also the honest limit of its self-protection: against
-  something that is already administrator, it has none.
+  cannot kill it, end its scheduled task, or change it. If an administrator
+  ends it, the task starts it again within a minute. Against something that is
+  already administrator it has no protection at all.
 
 ## Known weaknesses
 

@@ -451,6 +451,13 @@ class Config:
     pmu_light_llc_refs_min: float = 4.0
     perf_score_strong: int = 75         # fast-mode shape
 
+    # -- update check (updates.py) ---------------------------------------------
+    # The window asks GitHub's public API, a few seconds after it opens and
+    # once a day, whether a newer release exists and whether a published
+    # security advisory covers this version. Nothing is downloaded. The
+    # per-user file may turn it off but not back on over the admin file.
+    update_check: bool = True
+
     # Not settable from any file (bookkeeping, filled in by load()).
     load_warnings: list[str] = field(default_factory=list, repr=False, compare=False)
 
@@ -577,6 +584,9 @@ _USER_BOUNDED = {
 }
 # Collections the per-user file may only ADD to (union with the defaults).
 _USER_ADDITIVE = {"known_miner_names", "known_miner_substrings", "pool_ports"}
+# Switches the per-user file may only turn OFF: privacy preferences that do
+# not touch detection. An admin `false` stays false.
+_USER_OFF_ONLY = {"update_check"}
 _VERDICTS = {"Likely Miner", "Suspicious", "Clean"}
 _NOT_SETTABLE = {"load_warnings"}
 _SCORE_NAMES = {"suspicious_cap", "hard_memory", "hard_name", "hard_probe",
@@ -684,7 +694,7 @@ def _apply(cfg: "Config", data: dict, warnings: list[str], *, restricted: bool,
     for k, v in data.items():
         if k not in known:
             continue  # unknown keys are ignored so an old file never breaks a run
-        if restricted and k not in _USER_BOUNDED and k not in _USER_ADDITIVE:
+        if restricted and k not in (_USER_BOUNDED.keys() | _USER_ADDITIVE | _USER_OFF_ONLY):
             warnings.append(f"ignored '{k}' in {src}: only the admin config "
                             f"({system_config_path()}) may change it")
             continue
@@ -706,6 +716,8 @@ def _apply(cfg: "Config", data: dict, warnings: list[str], *, restricted: bool,
                 continue
         if restricted and k in _USER_ADDITIVE:
             val = getattr(cfg, k) | val
+        if restricted and k in _USER_OFF_ONLY:
+            val = getattr(cfg, k) and val
         overrides[k] = val
         if applied is not None:
             applied.add(k)
