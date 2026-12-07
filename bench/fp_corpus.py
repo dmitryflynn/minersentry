@@ -49,6 +49,37 @@ _COMPUTE = (
 )
 _NODE = "let x=1.1; for(;;){ for(let i=0;i<5e6;i++){ x=(x*1.0000001)%97+1; } }"
 
+# Native, branch-light or memory-heavy work: what the hardware-counter (perf)
+# signal could plausibly mistake for RandomX. The Python and Node loops above
+# branch on every iteration and could never resemble it. Each needs numpy or
+# only the standard library, and none allocates more than 256 MiB.
+_NATIVE = {
+    "numpy matrix multiply": (
+        "import numpy as np\na = np.random.rand(256, 256)\n"
+        "while True:\n    a = (a @ a) / 256.0\n",
+        "dense numeric work, very few branches"),
+    "numpy random gather over 256 MiB": (
+        "import numpy as np\na = np.ones(1 << 25, dtype=np.int64)\n"
+        "idx = np.random.randint(0, a.size, 1 << 20)\n"
+        "while True:\n    idx = (idx * 1103515245 + 12345) % a.size\n    a[idx].sum()\n",
+        "random reads across a large buffer, the memory-hard part of RandomX"),
+    "numpy streaming sum over 256 MiB": (
+        "import numpy as np\na = np.ones(1 << 25, dtype=np.int64)\n"
+        "while True:\n    a.sum()\n",
+        "a memory-bandwidth-bound scan"),
+    "numpy sort": (
+        "import numpy as np\nwhile True:\n    np.sort(np.random.rand(1 << 22))\n",
+        "native sorting"),
+    "lzma compression": (
+        "import lzma, os\nb = os.urandom(1 << 16) * 64\n"
+        "while True:\n    lzma.compress(b, preset=1)\n",
+        "native compression with heavy cache traffic"),
+    "SHA-256 over a 16 MiB buffer": (
+        "import hashlib, os\nb = os.urandom(1 << 24)\n"
+        "while True:\n    hashlib.sha256(b).digest()\n",
+        "straight-line native hashing, almost no branches"),
+}
+
 
 def _unsigned_python(tmp: str) -> str:
     exe = os.path.join(tmp, "python-copy.exe")
@@ -88,7 +119,31 @@ def _profiles(tmp: str):
     if nd:
         out.append(("node CPU compute", [nd, "-e", _NODE],
                     "a JS runtime pinning a core"))
+    import importlib.util
+    have_numpy = importlib.util.find_spec("numpy") is not None
+    for i, (label, (code, mimics)) in enumerate(_NATIVE.items()):
+        if "numpy" in code and not have_numpy:
+            continue
+        path = os.path.join(tmp, f"native{i}.py")
+        with open(path, "w") as f:
+            f.write(code)
+        out.append((label + " (unsigned)", [py, path], mimics))
     return out
+
+
+def counters_note() -> str:
+    """Whether this run could read hardware counters, so a clean result is
+    not mistaken for one that tested the perf signal when it could not."""
+    if sys.platform == "win32":
+        from minersentry import etwpmc
+        if etwpmc.available():
+            return "Hardware counters: read (elevated, ETW), so the perf signal was live."
+        return ("Hardware counters: NOT read (needs Administrator on Windows), so the "
+                "perf signal could not fire in this run.")
+    from minersentry import perfcounters
+    if perfcounters.available():
+        return "Hardware counters: read (perf_event_open), so the perf signal was live."
+    return "Hardware counters: NOT read (perf_event_paranoid), so the perf signal could not fire."
 
 
 def run_profile(label: str, argv: list[str], duration: float) -> dict:
@@ -166,9 +221,12 @@ def _write(md_path: str, csv_path: str, rows, fps, susp, duration) -> None:
         "# MinerSentry false-positive corpus",
         "",
         f"{len(rows)} **benign** heavy workloads, each run for {duration:.0f}s. They "
-        "deliberately resemble a miner (sustained full-core CPU; the SHA-256 case "
-        "also keeps real crypto constants resident). A **Likely Miner** verdict on "
-        "any of these is a false positive.",
+        "deliberately resemble a miner: sustained full-core CPU, real crypto "
+        "constants resident, and native branch-light or memory-heavy work of the "
+        "kind the hardware-counter signal could mistake for RandomX. A **Likely "
+        "Miner** verdict on any of these is a false positive.",
+        "",
+        counters_note(),
         "",
         f"**Result: {len(fps)} false positive(s), {len(susp)} suspicious, "
         f"{len(rows) - len(fps) - len(susp)} clean.**",

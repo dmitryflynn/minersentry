@@ -228,7 +228,10 @@ def score_perf(counts: dict | None, cfg: Config) -> Signal:
     if shape.kind == "fast":
         return Signal("perf", cfg.perf_score_strong, shape.describe())
     if shape.kind == "light":
-        return Signal("perf", cfg.perf_score_moderate, shape.describe())
+        # Recognised but not scored: straight-line hashing (SHA-256 over a
+        # buffer that fits in L3) has the same shape. See pmu.py.
+        return Signal("perf", 0, shape.describe() + ", not scored: plain "
+                      "hashing looks the same")
     return Signal("perf", 0, shape.describe())
 
 

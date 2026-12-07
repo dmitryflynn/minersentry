@@ -23,10 +23,14 @@ Where the numbers come from, and why it is not simpler:
   runs elevated, enables each tracked connection, and refuses any reading whose
   EnableCollection flag did not come back as 1. IPv4 only.
 
-The elevated Windows path is UNTESTED on a real elevated machine: it was built
-and unit-tested against a mocked API on an unelevated one. The unelevated
-behaviour (access denied on enable, EnableCollection 0 on read) is exercised for
-real in the tests.
+The elevated Windows path was verified on a real elevated machine on
+2026-12-04 (#14). On a live loopback connection it counted exactly the
+1,500 bytes sent and 9 received. Sampled every 0.5 s and fed to
+cadence.analyse with the timings scaled down tenfold, a share-like beat
+(~300 B every 3 s) was recognised and a bulk upload was not. The unelevated
+behaviour (access denied on enable, EnableCollection 0 on read) is exercised
+for real in the tests. The Linux `ss` path has still not been run on real
+hardware.
 """
 
 from __future__ import annotations
@@ -258,7 +262,8 @@ class _WinEStatsApi:
 class EStatsCollector:
     """Per-connection byte counts from the Windows TCP stack (Administrator).
 
-    UNTESTED on a real elevated machine. The logic is unit-tested with a fake
+    Verified elevated on real hardware (see the module docstring). The logic
+    is also unit-tested with a fake
     API; the unelevated refusal is tested against the real API.
 
     Rules, in order:

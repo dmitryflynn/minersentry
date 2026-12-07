@@ -795,9 +795,10 @@ the GUI stuck showing "Scan error".
   data, never clean.
 - The `perf` thresholds come from one Intel machine
   ([bench/pmu_calibration.md](bench/pmu_calibration.md)). AMD's L3 events are
-  unverified, and the Linux backend has not been run on real hardware yet. The
-  light-mode shape is thin evidence (SHA-256 sits close to it), so it scores
-  lower. The signal convicts only alongside something miner-specific.
+  unverified, and the Linux backend has not been run on real hardware yet.
+  RandomX light mode (the 256 MiB-cache evasion) is named in the detail but
+  not scored: plain SHA-256 hashing over a buffer that fits in L3 has the same
+  shape. The signal convicts only alongside something miner-specific.
   Before this calibration the signal measured cache misses per instruction,
   and real RandomX turned out to miss *less* than the Windows compositor, so
   it could never fire on a miner.

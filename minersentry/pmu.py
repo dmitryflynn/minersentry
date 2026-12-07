@@ -28,9 +28,12 @@ ratio over the instructions the process actually ran:
 
 Light mode (a 256 MiB cache instead of the 2 GiB dataset, the evasion the
 README lists) computes dataset items on the fly: almost no branches (~7 / 1k),
-modest L3 traffic (~8 / 1k) that still mostly hits (~74%). SHA-256 is the
-benign program nearest to it (6 branches / 1k) and misses far more (38% hit).
-The light-mode shape is thinner evidence and scores lower.
+modest L3 traffic (~8 / 1k) that still mostly hits (~74%). It is recognised
+and named in the detail, but it is NOT scored: SHA-256 over a 16 MiB buffer
+has the same shape. In the calibration it missed far more (38% hits) because
+other workloads were evicting its buffer; run alone, the buffer fits in L3 and
+it matched the light-mode shape in the false-positive corpus. A shape that
+benign hashing reaches whenever the cache is quiet is not evidence.
 
 Calibration (one machine, Intel hybrid; AMD's L3 events are not verified):
 bench/pmu_calibration.md.
