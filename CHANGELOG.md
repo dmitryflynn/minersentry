@@ -13,6 +13,12 @@ advisory. Releases and downloads are on the
   that has just become busy is scanned on the next pass without waiting for
   the 45 s timer. Against the benign test target: about 50 s every time,
   from 53 to 179 s before.
+- **Padding no longer hides a busy miner's strings.** Processes over 128 MiB
+  were sampled, so a miner could commit a few hundred MiB and bury its pool
+  strings between the samples. A benign target padded to 400 MiB scored Clean.
+  A process holding a core from outside the system and program folders is now
+  read in full up to 768 MiB, at most once every 10 minutes; the same target
+  scores Likely Miner. The false-positive corpus is still 0 of 10.
 
 ## 1.0.4 (2026-12-13)
 
