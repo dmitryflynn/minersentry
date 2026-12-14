@@ -197,6 +197,8 @@ class Engine:
                 self._expected_parent[child.strip().lower()] = parent.strip().lower()
         self._parent_names: dict[int, str] = {}
         self._mem_cache: dict[int, memscan.MemScanResult] = {}  # from deep scans
+        # When each untrusted busy process was last read whole (deep thread).
+        self._read_whole_at: dict[int, float] = {}
         # Per-PID metadata cache (refresh the process name on every pass).
         # Recomputing exe()/username()/Authenticode every
         # pass for ~300 processes made each pass multi-second).
@@ -775,8 +777,10 @@ class Engine:
         # has been holding a core IS worth it: sampling 37 MiB of one missed
         # every stratum string a page was holding in a real test.
         full_max = self.cfg.mem_full_scan_max_bytes
-        if pid in self._renderers and self._holds_a_core(pid):
+        if self._worth_reading_whole(pid):
             full_max = max(full_max, self.cfg.mem_busy_tab_full_scan_max_bytes)
+            if pid not in self._renderers:
+                self._note_read_whole(pid)
         budget, region_cap = memscan.budget_for(
             self._proc_private(pid), self.cfg.mem_max_bytes_per_proc,
             self.cfg.mem_max_region_read, full_max)
@@ -792,6 +796,37 @@ class Engine:
         if self._same_process(pid, ctime):
             self._mem_cache[pid] = r
         return r
+
+    def _worth_reading_whole(self, pid: int) -> bool:
+        """Read this process in full up to the larger limit, not sampled?
+
+        A busy browser tab, as before. And a busy process running from
+        outside the system and program folders: a miner that committed a
+        few hundred MiB of padding and wrote its strings deep inside it was
+        sampled past them and scored Clean (a real test: 400 MiB of
+        padding, strings 37% in). Reading 400 MiB whole took 35 to 40 s on
+        the background thread, and editors and games installed under the
+        user's profile match too, so such a process is read whole at most
+        once per `mem_whole_reread_interval`: a miner's pool strings stay
+        resident, so the first full read finds them.
+        """
+        if not self._holds_a_core(pid):
+            return False
+        if pid in self._renderers:
+            return True
+        meta = self._meta.get(pid)
+        if not meta or trust.in_trusted_dir(meta[1], self.cfg.trusted_dirs):
+            return False
+        last = self._read_whole_at.get(pid)
+        return last is None or time.time() - last >= self.cfg.mem_whole_reread_interval
+
+    def _note_read_whole(self, pid: int) -> None:
+        now = time.time()
+        self._read_whole_at[pid] = now
+        if len(self._read_whole_at) > 512:     # forget long-gone processes
+            keep = self.cfg.mem_whole_reread_interval
+            self._read_whole_at = {p: t for p, t in self._read_whole_at.items()
+                                   if now - t < keep}
 
     def _holds_a_core(self, pid: int) -> bool:
         """Whether this process's CPU signal is currently non-zero."""

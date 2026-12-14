@@ -77,8 +77,9 @@ profile.
 ## Known weaknesses
 
 These are documented rather than hidden, with the reasoning in the README:
-RandomX light mode avoids the dataset signal; padding a process past 128 MiB can
-hide strings in the sampling gaps; Linux exposes no TCP connection age; reading
+RandomX light mode avoids the dataset signal; padding a busy process past
+768 MiB (128 MiB for one running from a system or program folder) can hide
+strings in the sampling gaps; Linux exposes no TCP connection age; reading
 another user's memory or arguments needs elevation; and the probe's decoys are
 distinguishable by a determined miner.
 

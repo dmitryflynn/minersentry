@@ -396,10 +396,14 @@ class Config:
     # from the budget for private memory, so DLLs cannot use up the read
     # before the heap is reached.
     mem_image_budget_bytes: int = 64 * 1024 * 1024
-    # A browser content process that is holding a core is read completely up
-    # to this size instead of sampled. About 20 MiB/s on a background thread,
-    # and only for a tab that has already earned the attention.
+    # A browser content process, or a process from an untrusted folder, that
+    # is holding a core is read completely up to this size instead of
+    # sampled. About 20 MiB/s on a background thread, and only for a process
+    # that has already earned the attention.
     mem_busy_tab_full_scan_max_bytes: int = 768 * 1024 * 1024
+    # A busy process from an untrusted folder is read whole at most this
+    # often (seconds); sampled in between. Browser tabs are not limited.
+    mem_whole_reread_interval: float = 600.0
     # Miner strings live early in the heap/data; the ~2 GiB RandomX dataset is
     # detected from region *size* (VirtualQueryEx) without reading it. So a
     # modest per-process read budget keeps deep scans fast without missing hits.

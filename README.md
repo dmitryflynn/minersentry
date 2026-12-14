@@ -934,10 +934,14 @@ the window stuck on "Scan error".
 - The memory scan reads about 20 MiB per second (dozens of text searches per
   chunk; one combined regex was about 7x slower, so it stays this way). Processes
   up to 128 MiB, about the size of a miner, are read **in full**. Bigger ones get
-  a fixed budget spread across their memory regions. A miner that pads itself past
-  that limit and hides its strings in the gaps can get past the string search,
-  though its dataset size, arguments, pool traffic and CPU use are unaffected. The
-  ~2 GiB RandomX dataset is spotted by its size and never read.
+  a fixed budget spread across their memory regions, unless they're holding a
+  core and run from outside the system and program folders: those are read in
+  full up to 768 MiB, at most once every 10 minutes. A test target padded to
+  400 MiB with its strings buried in the middle went from Clean to Likely Miner
+  with that change. A miner that pads itself past 768 MiB can still hide its
+  strings in the gaps, though its dataset size, arguments, pool traffic and CPU
+  use are unaffected. The ~2 GiB RandomX dataset is spotted by its size and
+  never read.
 - On Windows the OS reports how old a connection is (`Get-NetTCPConnection`), so
   even a short scan can tell an hours-old pool connection from a new one. Linux
   doesn't, so there "long-lived" means MinerSentry has watched it for
