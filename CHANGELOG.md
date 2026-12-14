@@ -4,6 +4,16 @@ What changed in each release, newest first. Security fixes link to their
 advisory. Releases and downloads are on the
 [releases page](https://github.com/dmitryflynn/minersentry/releases).
 
+## Unreleased
+
+- **The background watcher alerts sooner.** It memory-scanned inline, so its
+  light passes waited behind a deep pass over busy browsers that took 30 to
+  90 s. A newly started miner took up to about three minutes to be convicted.
+  Memory scans now run on a thread, as they do in the window, and a process
+  that has just become busy is scanned on the next pass without waiting for
+  the 45 s timer. Against the benign test target: about 50 s every time,
+  from 53 to 179 s before.
+
 ## 1.0.4 (2026-12-13)
 
 ### Background watcher

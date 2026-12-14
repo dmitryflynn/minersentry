@@ -759,7 +759,11 @@ class Engine:
                 if pid in group:
                     return i
             return 6
-        return sorted(capped, key=rank)
+        # Within a rank, a process never memory-scanned goes first: it is the
+        # one whose verdict can change. A busy browser already scanned last
+        # sweep took 5 to 7 s each in front of a new miner.
+        scanned = set(self._mem_cache)
+        return sorted(capped, key=lambda pid: (rank(pid), pid in scanned))
 
     def scan_memory(self, pid: int) -> memscan.MemScanResult:
         """Memory-scan one PID and cache the result (used by the deep worker)."""

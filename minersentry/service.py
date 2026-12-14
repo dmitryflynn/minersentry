@@ -24,6 +24,7 @@ import os
 import shlex
 import subprocess
 import sys
+import threading
 import time
 
 from . import dnscache as dns_mod
@@ -212,6 +213,31 @@ def should_alert(verdict: str, min_verdict: str) -> bool:
     return rank.get(verdict, 0) >= rank.get(min_verdict, 2) > 0
 
 
+def deep_targets(targets: list[int], swept: set[int], now: float, next_deep: float,
+                 interval: float) -> tuple[list[int], float]:
+    """What the next background deep sweep covers, and when the one after it
+    is due. Pure, so it is unit-tested.
+
+    Every `interval`, all of `targets` (the engine's list: busy processes,
+    pool-connected, miner-named and so on). In between, only targets never
+    memory-scanned: a process that has just become busy is looked at on the
+    next pass, not up to `interval` later. Each is scanned once that way, so
+    a machine with many busy processes does not sweep continuously.
+    """
+    if now >= next_deep:
+        return list(targets), now + interval
+    return [pid for pid in targets if pid not in swept], next_deep
+
+
+def _sweep(engine: Engine, pids: list[int], log: AuditLog) -> None:
+    """One deep sweep, on its own thread. A failure is logged, never raised:
+    it would only end this thread, and the next sweep tries again."""
+    try:
+        engine.deep_sweep(pids)
+    except Exception as e:  # noqa: BLE001
+        log.event(f"deep scan error: {type(e).__name__}: {e}")
+
+
 def run(cfg: Config | None = None, once: bool = False,
         alert: bool = True, audit: AuditLog | None = None, icon=None) -> int:
     """Monitor until stopped. Returns the number of alerts raised."""
@@ -238,6 +264,8 @@ def run(cfg: Config | None = None, once: bool = False,
     seen_lookups: set[str] = set()
     alerts = 0
     next_deep = 0.0
+    sweeper = None               # the background deep sweep, when one runs
+    swept: set[int] = set()      # PIDs memory-scanned at least once
     next_persist = 0.0
     next_tamper = 0.0            # check on the first pass: no blind window
     installed_at_start = status().startswith("installed")
@@ -304,9 +332,12 @@ def run(cfg: Config | None = None, once: bool = False,
                     notify("MinerSentry: autostart entry removed",
                            "Something deleted the scheduled task / unit that starts "
                            "MinerSentry at boot. Reinstall with --install.", cfg)
-        deep = cfg.deep_auto_interval > 0 and now >= next_deep
-        if deep:
-            next_deep = now + cfg.deep_auto_interval
+        # A single pass (once=True) memory-scans inline. The running watcher
+        # does it on a thread, after the light pass, like the window: inline,
+        # one deep pass over busy browsers took 30 to 90 s, the light passes
+        # waited behind it, and a new miner took about three minutes to be
+        # convicted instead of well under one.
+        deep = once and cfg.deep_auto_interval > 0
         try:
             results = engine.scan_once(deep=deep)
         except Exception as e:  # noqa: BLE001 - a bad pass must not end the watch
@@ -347,6 +378,15 @@ def run(cfg: Config | None = None, once: bool = False,
             # exhaust it over repeated runs.
             engine.close()
             return alerts
+        if cfg.deep_auto_interval > 0 and (sweeper is None or not sweeper.is_alive()):
+            pick, next_deep = deep_targets(list(engine._deep_targets), swept, now,
+                                           next_deep, cfg.deep_auto_interval)
+            if pick:
+                swept.update(pick)
+                sweeper = threading.Thread(target=_sweep, args=(engine, pick, log),
+                                           name="deep-sweep", daemon=True)
+                sweeper.start()
+        swept &= live
         time.sleep(max(0.5, cfg.scan_interval))
 
 
