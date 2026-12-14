@@ -4,7 +4,7 @@ What changed in each release, newest first. Security fixes link to their
 advisory. Releases and downloads are on the
 [releases page](https://github.com/dmitryflynn/minersentry/releases).
 
-## 1.0.4 (2026-12-06)
+## 1.0.4 (2026-12-13)
 
 ### Background watcher
 
