@@ -408,7 +408,27 @@ def temp_root(monkeypatch, tmp_path):
     monkeypatch.setattr(service.sys, "platform", "win32")
     monkeypatch.setattr(service.sys, "_MEIPASS", str(tmp_path / "_MEI00001111"),
                         raising=False)
+    # As the packaged watcher's folders are: owned by SYSTEM. The test below
+    # uses the real owner.
+    monkeypatch.setattr(service.winpaths, "file_owner_sid", lambda path: "S-1-5-18")
     return tmp_path
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows file owners")
+def test_a_folder_a_user_made_is_never_swept(temp_root, monkeypatch):
+    """Any user may create folders in C:\\Windows\\Temp (measured), name them
+    _MEI..., and forge the marker. SYSTEM deleting a folder the user owns let
+    the user swap a subfolder for a junction mid-delete, and SYSTEM deleted
+    wherever it led. Only SYSTEM- or Administrators-owned folders are swept."""
+    monkeypatch.undo()                        # the real owner: this user
+    monkeypatch.setattr(service.sys, "platform", "win32")
+    forged = unpacked(temp_root, "_MEI0000f00d1")
+    stale = temp_root / "_MEI0000f00d2-stale"   # used to be deleted unchecked
+    (stale / "lib").mkdir(parents=True)
+    if service.winpaths.file_owner_sid(str(forged)) in service._ADMIN_OWNERS:
+        pytest.skip("run elevated: these folders are an administrator's")
+    assert service.sweep_unpacked([str(temp_root)]) == []
+    assert forged.exists() and stale.exists()
 
 
 def test_a_leftover_unpack_folder_is_deleted(temp_root):
@@ -545,3 +565,47 @@ def test_stopping_asks_first_and_kills_only_what_stays(monkeypatch):
     monkeypatch.setattr(service, "sweep_unpacked", lambda *a, **k: order.append("sweep") or [])
     service._stop_watcher(EXE, wait=1)
     assert order == ["/change", "ask", "/end", "sweep"]
+
+
+# == the stop event can't be planted ==========================================
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named events")
+def test_a_stop_event_made_first_by_a_user_is_not_listened_to(monkeypatch):
+    """Any user may create objects in Global\\ (measured unelevated). An event
+    that already exists comes back with its creator's DACL, so one planted
+    before the watcher started let that user stop it whenever the task
+    restarted it. Only one SYSTEM created is listened to."""
+    import ctypes
+    import uuid
+    from ctypes import wintypes
+    name = f"Local\\MinerSentryTest-{uuid.uuid4()}"
+    monkeypatch.setattr(service, "STOP_EVENT", name)
+    monkeypatch.setattr(service, "stop_event_squatter", None)
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    planted = k32.CreateEventW(None, True, False, name)     # the attacker's
+    assert planted
+    try:
+        assert service.listen_for_stop() is False
+        assert service.stop_event_squatter not in (None, service.SYSTEM_SID)
+    finally:
+        k32.CloseHandle(planted)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows named events")
+def test_an_owner_is_read_from_a_kernel_object():
+    import ctypes
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateEventW.restype = wintypes.HANDLE
+    k32.CreateEventW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    import uuid
+    # Named: an unnamed object has no security descriptor to read.
+    h = k32.CreateEventW(None, True, False, f"Local\\MinerSentryOwner-{uuid.uuid4()}")
+    try:
+        owner = service.kernel_object_owner(h)
+        assert owner and owner.startswith("S-1-5-")
+    finally:
+        k32.CloseHandle(h)

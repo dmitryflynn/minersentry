@@ -560,12 +560,16 @@ def restore_file(stored: str) -> Result:
 
 
 def processes_using(path: str) -> list[psutil.Process]:
-    """Live processes running this exact image."""
+    """Live processes running this exact image.
+
+    By the file each runs NOW (winpaths.image_path): psutil's path is the one
+    it started from, so a miner renamed while running was not found under
+    its real file, and stopping it before the move failed."""
     want = os.path.normcase(os.path.abspath(path))
     out = []
     for p in psutil.process_iter(["exe"]):
         try:
-            exe = p.info.get("exe") or ""
+            exe = winpaths.image_path(p.pid) or p.info.get("exe") or ""
             if exe and os.path.normcase(os.path.abspath(exe)) == want:
                 out.append(p)
         except (psutil.NoSuchProcess, psutil.AccessDenied):

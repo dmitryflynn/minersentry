@@ -161,3 +161,73 @@ def file_owner_sid(path: str) -> str | None:
             k32.LocalFree(text)
     finally:
         k32.LocalFree(descriptor)
+
+
+# -- which file a process is running ------------------------------------------
+# psutil's exe() is the path the process was STARTED from. Windows lets a
+# running image be renamed, and that path then names whatever was put there
+# afterwards: rename a running miner and drop a signed program in its place,
+# and every check of "its" file (signature, folder) looked at the decoy.
+# QueryFullProcessImageNameW follows the rename to the file actually running.
+def image_path(pid: int) -> str:
+    """The file `pid` is running now, or "" if Windows won't say. Windows only."""
+    if not IS_WINDOWS or pid <= 0:
+        return ""
+    from ctypes import wintypes
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR,
+                                               ctypes.POINTER(wintypes.DWORD)]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value
+    finally:
+        k32.CloseHandle(h)
+
+
+class held_file:
+    """Hold `path` open so it can't be renamed, replaced or written while
+    held (read access, read-only sharing: measured, a rename then fails with
+    a sharing violation). `bool(held)` says whether it is held. Windows only;
+    elsewhere nothing is held."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._h = None
+
+    def __enter__(self):
+        if IS_WINDOWS and self.path:
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateFileW.restype = wintypes.HANDLE
+            k32.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                                        wintypes.HANDLE]
+            GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING = 0x80000000, 0x1, 3
+            h = k32.CreateFileW(self.path, GENERIC_READ, FILE_SHARE_READ, None,
+                                OPEN_EXISTING, 0, None)
+            if h and h != wintypes.HANDLE(-1).value:
+                self._h = h
+        return self
+
+    def __bool__(self) -> bool:
+        return self._h is not None
+
+    def __exit__(self, *exc):
+        if self._h is not None:
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle(self._h)
+            self._h = None
+        return False

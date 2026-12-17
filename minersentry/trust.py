@@ -169,7 +169,15 @@ def is_trusted(exe: str, trusted_dirs: tuple[str, ...],
     if not exe:
         return False
     key = exe.lower()
-    ck = (key, trusted_dirs, untrusted_hints)
+    # Keyed by the FILE as well as its path. Keyed by the path alone, a
+    # signed program checked once left its answer behind for whatever was
+    # written there later, for as long as the watcher ran (days).
+    try:
+        st = os.stat(exe)
+        ident = (st.st_size, st.st_mtime_ns, st.st_ino, st.st_dev)
+    except (OSError, ValueError):
+        ident = None
+    ck = (key, ident, trusted_dirs, untrusted_hints)
     if ck in _cache:
         return _cache[ck]
     if _under(exe, trusted_dirs):
@@ -183,5 +191,7 @@ def is_trusted(exe: str, trusted_dirs: tuple[str, ...],
                 result = _winverifytrust(exe) is True
             except Exception:  # noqa: BLE001 - trust check must never crash a scan
                 result = False
+    if len(_cache) > 4096:          # one entry per file version; bound it
+        _cache.clear()
     _cache[ck] = result
     return result

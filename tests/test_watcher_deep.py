@@ -37,6 +37,13 @@ def test_every_target_is_scanned_again_when_the_timer_comes_round():
     assert pick == [10, 20] and due == 195.0
 
 
+def test_a_process_due_its_first_whole_read_is_swept_again_at_once():
+    """Swept before its CPU history said it was busy, it was only sampled."""
+    pick, due = service.deep_targets([10, 20, 30], {10, 20, 30}, now=110.0,
+                                     next_deep=145.0, interval=45.0, eager=[20])
+    assert pick == [20] and due == 145.0
+
+
 # == the loop =================================================================
 class FakeEngine:
     def __init__(self):
@@ -55,6 +62,9 @@ class FakeEngine:
 
     def close(self):
         pass
+
+    def wants_whole_read(self, pid):
+        return False
 
     def __getattr__(self, name):          # start_* helpers
         return lambda *a, **k: None
@@ -114,3 +124,38 @@ def test_a_process_never_scanned_goes_before_one_already_scanned():
         assert eng.deep_scan_targets()[0] == 103
     finally:
         eng.close()
+
+
+# == a failed pass ============================================================
+def test_a_failed_pass_does_not_repeat_alerts(monkeypatch, tmp_path):
+    """A pass that raises saw no processes; it must not read as "everything
+    exited". It used to, and the next pass alerted on the same miner again."""
+    from types import SimpleNamespace
+    miner = SimpleNamespace(pid=77, name="x.exe", verdict="Likely Miner", score=90,
+                            signal_summary="cpu=92, memory=100")
+
+    class Flaky(FakeEngine):
+        n = 0
+
+        def scan_once(self, deep=False):
+            self.n += 1
+            if self.n == 2:
+                raise OSError("transient")
+            return [miner]
+    eng = Flaky()
+    monkeypatch.setattr(service, "Engine", lambda **k: eng)
+    passes = []
+
+    def sleep(_seconds):
+        passes.append(1)
+        if len(passes) >= 3:
+            raise KeyboardInterrupt
+    monkeypatch.setattr(service.time, "sleep", sleep)
+    alerts = []
+    monkeypatch.setattr(service, "notify", lambda title, body, cfg: alerts.append(title))
+    try:
+        service.run(cfg=quiet_config(), alert=True,
+                    audit=service.AuditLog(path=str(tmp_path / "a.log")))
+    except KeyboardInterrupt:
+        pass
+    assert eng.n == 3 and alerts == ["MinerSentry: Likely Miner"]

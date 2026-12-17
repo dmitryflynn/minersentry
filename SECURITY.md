@@ -65,7 +65,10 @@ profile.
   packaged — never by name. Naming a miner `MinerSentry.exe` does not hide it.
 - **Signed does not mean trusted.** A signature earns nothing in Temp, Roaming,
   the Recycle Bin or Fonts, and interpreters and injection hosts (`python`,
-  `node`, `svchost`, `explorer`, …) are never dampened at all.
+  `node`, `svchost`, `explorer`, …) are never dampened at all. The signature
+  checked is the file the process is running now, held open during the check:
+  a running program can be renamed, and the path it started from may by then
+  hold a different, signed file.
 - **Response actions never run on their own.** Suspend, quarantine, autostart
   removal and firewall rules are each confirmed, journalled, and reversible.
   Terminate is confirmed too, but it cannot be undone.
@@ -73,6 +76,10 @@ profile.
   cannot kill it, end its scheduled task, or change it. If an administrator
   ends it, the task starts it again within a minute. Against something that is
   already administrator it has no protection at all.
+- **Nothing a user creates can steer the service.** Any user may create named
+  objects in `Global\`, so the service listens for a stop request only on an
+  event SYSTEM created, and its counter lock lives in a private namespace
+  only administrators can open.
 
 ## Known weaknesses
 

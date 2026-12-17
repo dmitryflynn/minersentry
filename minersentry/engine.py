@@ -24,7 +24,7 @@ from . import cmdline as cmdline_mod
 from . import containers as containers_mod
 from . import procevents as procevents_mod
 from . import cadence as cadence_mod
-from . import etwpmc, memscan, perfcounters, poolintel, power, tcpstats, trust
+from . import etwpmc, memscan, perfcounters, poolintel, power, tcpstats, trust, winpaths
 from .audit import AuditLog
 from .config import Config
 from .scoring import (
@@ -190,6 +190,9 @@ class Engine:
         # for a miner written in Python but removed what used to cover this.
         self._own_code_roots = _own_code_roots()
         self._own_tooling: set[int] = set()
+        # pid -> the path it was started from, kept only where that differs
+        # from the file it runs now (renamed or moved while running).
+        self._launch_exe: dict[int, str] = {}
         self._expected_parent = {}
         for pair in self.cfg.expected_parents:
             child, _, parent = pair.partition(":")
@@ -197,8 +200,13 @@ class Engine:
                 self._expected_parent[child.strip().lower()] = parent.strip().lower()
         self._parent_names: dict[int, str] = {}
         self._mem_cache: dict[int, memscan.MemScanResult] = {}  # from deep scans
-        # When each untrusted busy process was last read whole (deep thread).
-        self._read_whole_at: dict[int, float] = {}
+        # When each untrusted busy process was last read whole (deep thread):
+        # pid -> (its create time, when). The create time keeps a reused PID
+        # from inheriting another process's wait.
+        self._read_whole_at: dict[int, tuple[float | None, float]] = {}
+        # pid -> (create time, string hits of its last whole read). The
+        # sampled scans between whole reads add to these, never replace them.
+        self._whole_hits: dict[int, tuple[float | None, list]] = {}
         # Per-PID metadata cache (refresh the process name on every pass).
         # Recomputing exe()/username()/Authenticode every
         # pass for ~300 processes made each pass multi-second).
@@ -312,6 +320,9 @@ class Engine:
         self._renderers.discard(pid)
         self._container.pop(pid, None)
         self._own_tooling.discard(pid)
+        self._launch_exe.pop(pid, None)
+        self._whole_hits.pop(pid, None)
+        self._read_whole_at.pop(pid, None)
         self._warm.discard(pid)
         for key in [k for k in self._conn_seen if k[0] == pid]:
             self._conn_seen.pop(key, None)
@@ -545,7 +556,9 @@ class Engine:
         if not cfg.stealth_enabled:
             return []
         reasons: list[tuple[str, int]] = []
-        exe = info.exe or ""
+        # The path it was started from: a process renamed or moved while
+        # running left that path empty, which is the tell.
+        exe = self._launch_exe.get(info.pid, info.exe or "")
         if exe:
             lowered = exe.lower()
             if lowered.startswith("memfd:") or lowered.endswith(" (deleted)"):
@@ -658,12 +671,30 @@ class Engine:
     def _trusted(self, info: ProcInfo) -> bool:
         """Resolve (and cache) the trust flag on first need."""
         if info.trusted is None:
-            info.trusted = trust.is_trusted(info.exe, self.cfg.trusted_dirs,
-                                            self.cfg.signature_untrusted_dirs)
+            info.trusted = self._resolve_trust(info.pid, info.exe)
             meta = self._meta.get(info.pid)
             if meta is not None and meta[1] == info.exe:
                 self._meta[info.pid] = (*meta[:3], info.trusted)
         return bool(info.trusted)
+
+    def _resolve_trust(self, pid: int, exe: str) -> bool:
+        """Whether `exe`, the file `pid` runs, earns the trust discount.
+
+        A system folder is a path test (only an administrator can put a file
+        there). A signature is a test of a FILE, so on Windows the file is
+        held while it is checked and the process must still be running it
+        by that path: otherwise a running miner renamed away from `exe`,
+        with a signed program dropped in its place, was trusted on the
+        decoy's signature.
+        """
+        cfg = self.cfg
+        if not exe or trust.in_trusted_dir(exe, cfg.trusted_dirs) or not trust.IS_WINDOWS:
+            return trust.is_trusted(exe, cfg.trusted_dirs, cfg.signature_untrusted_dirs)
+        with winpaths.held_file(exe) as held:
+            now = winpaths.image_path(pid)
+            if not held or not now or os.path.normcase(now) != os.path.normcase(exe):
+                return False
+            return trust.is_trusted(exe, cfg.trusted_dirs, cfg.signature_untrusted_dirs)
 
     # -- deep (memory) scanning: driven async by the GUI, or sync by CLI -----
     def top_cpu_pids(self, limit: int | None = None) -> list[int]:
@@ -778,10 +809,12 @@ class Engine:
         # has been holding a core IS worth it: sampling 37 MiB of one missed
         # every stratum string a page was holding in a real test.
         full_max = self.cfg.mem_full_scan_max_bytes
+        whole = False
         if self._worth_reading_whole(pid):
             full_max = max(full_max, self.cfg.mem_busy_tab_full_scan_max_bytes)
             if pid not in self._renderers:
                 self._note_read_whole(pid)
+                whole = True
         budget, region_cap = memscan.budget_for(
             self._proc_private(pid), self.cfg.mem_max_bytes_per_proc,
             self.cfg.mem_max_region_read, full_max)
@@ -792,6 +825,18 @@ class Engine:
             full_walk=pid in self._big_mem_pids,
             region_samples=self.cfg.mem_region_samples,
             other_budget_bytes=self.cfg.mem_image_budget_bytes)
+        # A whole read happens at most every mem_whole_reread_interval; the
+        # sweeps between sample. A sample that misses what the whole read
+        # found is not evidence it left: replacing the result made a padded
+        # miner read Likely Miner at 90 s and Clean again at 102 s, and alert
+        # again at its next whole read.
+        if whole:
+            self._whole_hits[pid] = (ctime, list(r.hits))
+        else:
+            kept = self._whole_hits.get(pid)
+            if kept is not None and kept[0] == ctime:
+                have = {h.label for h in r.hits}
+                r.hits.extend(h for h in kept[1] if h.label not in have)
         # Deep scans run on a background thread and take seconds. Only keep the
         # result if the PID still belongs to the process we scanned.
         if self._same_process(pid, ctime):
@@ -819,15 +864,26 @@ class Engine:
         if not meta or trust.in_trusted_dir(meta[1], self.cfg.trusted_dirs):
             return False
         last = self._read_whole_at.get(pid)
-        return last is None or time.time() - last >= self.cfg.mem_whole_reread_interval
+        if last is None or not self._same_process(pid, last[0]):
+            return True
+        return time.time() - last[1] >= self.cfg.mem_whole_reread_interval
+
+    def wants_whole_read(self, pid: int) -> bool:
+        """Due a whole read it has not had: an untrusted process holding a
+        core, not read whole since it became one (browser tabs excluded:
+        they are read whole on every sweep anyway). The watcher sweeps these
+        without waiting for its timer."""
+        return pid not in self._renderers and self._worth_reading_whole(pid)
 
     def _note_read_whole(self, pid: int) -> None:
         now = time.time()
-        self._read_whole_at[pid] = now
+        self._read_whole_at[pid] = (self._live_ctime(pid), now)
         if len(self._read_whole_at) > 512:     # forget long-gone processes
             keep = self.cfg.mem_whole_reread_interval
-            self._read_whole_at = {p: t for p, t in self._read_whole_at.items()
-                                   if now - t < keep}
+            # A snapshot: the main thread pops from this dict (_forget_pid)
+            # while the deep thread prunes it.
+            self._read_whole_at = {p: v for p, v in list(self._read_whole_at.items())
+                                   if now - v[1] < keep}
 
     def _holds_a_core(self, pid: int) -> bool:
         """Whether this process's CPU signal is currently non-zero."""
@@ -1082,9 +1138,15 @@ class Engine:
                 except (psutil.NoSuchProcess, psutil.AccessDenied):
                     continue
                 try:
-                    exe = p.exe()
+                    launched = p.exe()
                 except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
-                    exe = ""
+                    launched = ""
+                # The file it runs NOW. psutil gives the path it started
+                # from, which after a rename names whatever was put there
+                # later: trust and folder checks must see the real file.
+                exe = winpaths.image_path(p.pid) or launched
+                if launched and os.path.normcase(launched) != os.path.normcase(exe):
+                    self._launch_exe[p.pid] = launched
                 try:
                     username = p.username() or ""
                 except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
