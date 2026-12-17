@@ -66,6 +66,20 @@ def test_trust_not_checked_for_processes_with_nothing_to_dampen(monkeypatch):
     calls = []
     monkeypatch.setattr(engine_module.trust, "is_trusted",
                         lambda *a, **k: calls.append(a) or True)
+    # PID 7003 is made up: have it run C:\x\idle.exe, held, as the trust
+    # check now confirms (test_rename_swap.py covers that check).
+    monkeypatch.setattr(engine_module.winpaths, "image_path", lambda pid: r"C:\x\idle.exe")
+
+    class Held:
+        def __init__(self, path):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+    monkeypatch.setattr(engine_module.winpaths, "held_file", Held)
     e = _engine()
     info = ProcInfo(7003); info.name = "idle.exe"; info.exe = r"C:\x\idle.exe"
     info.trusted = None

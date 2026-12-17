@@ -59,7 +59,8 @@ def test_it_is_read_whole_once_per_interval_then_sampled(monkeypatch):
         eng.scan_memory(1234)
         eng.scan_memory(1234)
         assert whole(budgets[0]) and not whole(budgets[1])
-        eng._read_whole_at[1234] -= eng.cfg.mem_whole_reread_interval
+        ctime, when = eng._read_whole_at[1234]
+        eng._read_whole_at[1234] = (ctime, when - eng.cfg.mem_whole_reread_interval)
         eng.scan_memory(1234)
         assert whole(budgets[2])
     finally:
@@ -108,8 +109,59 @@ def test_the_record_of_full_reads_stays_bounded(monkeypatch):
     eng, _ = make(monkeypatch, UNTRUSTED)
     try:
         old = eng.cfg.mem_whole_reread_interval + 1
-        eng._read_whole_at = {p: engine_mod.time.time() - old for p in range(600)}
+        eng._read_whole_at = {p: (None, engine_mod.time.time() - old) for p in range(600)}
         eng._note_read_whole(1234)
         assert set(eng._read_whole_at) == {1234}
+    finally:
+        eng.close()
+
+
+def test_a_reused_pid_does_not_inherit_the_wait(monkeypatch):
+    """A new process that gets a PID read whole minutes ago is read whole."""
+    eng, budgets = make(monkeypatch, UNTRUSTED)
+    born = [1000.0]
+    monkeypatch.setattr(eng, "_live_ctime", lambda pid: born[0])
+    try:
+        eng.scan_memory(1234)
+        born[0] = 2000.0                    # the old process exited; PID reused
+        eng.scan_memory(1234)
+        assert whole(budgets[0]) and whole(budgets[1])
+    finally:
+        eng.close()
+
+
+def test_the_watcher_is_told_which_processes_are_due_a_whole_read(monkeypatch):
+    eng, budgets = make(monkeypatch, UNTRUSTED)
+    try:
+        assert eng.wants_whole_read(1234)
+        eng.scan_memory(1234)
+        assert not eng.wants_whole_read(1234)       # once, not every pass
+        eng._renderers.add(1234)
+        assert not eng.wants_whole_read(1234)       # tabs: every sweep anyway
+    finally:
+        eng.close()
+
+
+def test_a_sample_after_a_whole_read_keeps_what_the_whole_read_found(monkeypatch):
+    """Measured: Likely Miner at 90 s, Clean again at 102 s, when the next
+    sweep's sample missed the strings the whole read had found."""
+    eng, budgets = make(monkeypatch, UNTRUSTED)
+    hit = engine_mod.memscan.MemHit(label="stratum pool URL scheme", weight=40,
+                                    where="string")
+    other = engine_mod.memscan.MemHit(label="XMRig miner identifier", weight=45,
+                                      where="string")
+    found = iter([[hit], [other], []])
+
+    def scan(pid, budget_bytes, max_region_read, **kw):
+        budgets.append((budget_bytes, max_region_read))
+        return engine_mod.memscan.MemScanResult(pid=pid, scanned=True, hits=next(found))
+    monkeypatch.setattr(engine_mod.memscan, "scan_process", scan)
+    try:
+        eng.scan_memory(1234)                               # whole: finds the URL
+        r = eng.scan_memory(1234)                           # sampled: finds xmrig only
+        assert not whole(budgets[1])
+        assert {h.label for h in r.hits} == {hit.label, other.label}
+        eng._forget_pid(1234)                               # exited: nothing carried
+        assert eng.scan_memory(1234).hits == []
     finally:
         eng.close()

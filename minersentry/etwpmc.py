@@ -480,6 +480,77 @@ def _run_window(on_event, acc, keys, sources, tid_to_pid, interval) -> Sample:
     return Sample(counts=counts, events=acc.events, interval=interval, keys=keys)
 
 
+# The private namespace the counter lock lives in, opened once per process
+# and kept open: a second open of it from the same process fails.
+_NAMESPACE = None
+_NAMESPACE_LOCK = threading.Lock()
+namespace_error = 0          # the last Windows error opening it, for diagnosis
+
+
+def _admin_namespace():
+    """A handle to the "MinerSentry" private namespace, bounded by the
+    Administrators group, or None. Created by the first copy, opened by the
+    rest."""
+    global _NAMESPACE, namespace_error
+    with _NAMESPACE_LOCK:
+        if _NAMESPACE:
+            return _NAMESPACE
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32.CreateBoundaryDescriptorW.restype = wintypes.HANDLE
+        k32.CreateBoundaryDescriptorW.argtypes = [wintypes.LPCWSTR, wintypes.ULONG]
+        k32.AddSIDToBoundaryDescriptor.argtypes = [ctypes.POINTER(wintypes.HANDLE),
+                                                   ctypes.c_void_p]
+        k32.DeleteBoundaryDescriptor.argtypes = [wintypes.HANDLE]
+        k32.CreatePrivateNamespaceW.restype = wintypes.HANDLE
+        k32.CreatePrivateNamespaceW.argtypes = [ctypes.c_void_p, wintypes.HANDLE,
+                                                wintypes.LPCWSTR]
+        k32.OpenPrivateNamespaceW.restype = wintypes.HANDLE
+        k32.OpenPrivateNamespaceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR]
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        adv.CreateWellKnownSid.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p,
+                                           ctypes.POINTER(wintypes.DWORD)]
+
+        class SECURITY_ATTRIBUTES(ctypes.Structure):
+            _fields_ = [("nLength", wintypes.DWORD), ("lpSecurityDescriptor", ctypes.c_void_p),
+                        ("bInheritHandle", wintypes.BOOL)]
+        boundary = wintypes.HANDLE(k32.CreateBoundaryDescriptorW(_MachineLock.NAMESPACE, 0))
+        if not boundary:
+            namespace_error = ctypes.get_last_error()
+            return None
+        try:
+            sid = ctypes.create_string_buffer(68)             # SECURITY_MAX_SID_SIZE
+            size = wintypes.DWORD(68)
+            WinBuiltinAdministratorsSid = 26
+            if (not adv.CreateWellKnownSid(WinBuiltinAdministratorsSid, None, sid,
+                                           ctypes.byref(size))
+                    or not k32.AddSIDToBoundaryDescriptor(ctypes.byref(boundary), sid)):
+                namespace_error = ctypes.get_last_error()
+                return None
+            sd = ctypes.c_void_p()
+            if not adv.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                    _MachineLock.SDDL, 1, ctypes.byref(sd), None):
+                namespace_error = ctypes.get_last_error()
+                return None
+            try:
+                sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+                ns = k32.CreatePrivateNamespaceW(ctypes.byref(sa), boundary,
+                                                 _MachineLock.NAMESPACE)
+                if not ns:
+                    namespace_error = ctypes.get_last_error()
+            finally:
+                k32.LocalFree(sd)
+            if not ns:                                     # another copy made it
+                ns = k32.OpenPrivateNamespaceW(boundary, _MachineLock.NAMESPACE)
+                if not ns:
+                    namespace_error = ctypes.get_last_error()
+                    return None
+            _NAMESPACE = ns
+            return ns
+        finally:
+            k32.DeleteBoundaryDescriptor(boundary)
+
+
 class _MachineLock:
     """One sampler per machine.
 
@@ -487,25 +558,41 @@ class _MachineLock:
     run. Without this lock, the SYSTEM watcher and an elevated GUI sampling at
     the same moment each stopped the other's live trace. A mutex owned by a
     process that died is handed on (WAIT_ABANDONED), so a crash cannot wedge it.
+
+    The mutex lives in a private namespace whose boundary is the
+    Administrators group. It used to be Global\\MinerSentry-PMC, and any
+    user may create objects in Global\\: a program running as the user that
+    created that mutex and held it kept the watcher from ever sampling, which
+    switched off the counter signal (the one RandomX light mode needs). A
+    token without an enabled Administrators group can neither create nor
+    open this namespace. If it can't be had, the window samples unlocked:
+    refusing to sample is what holding the lock was for.
     """
-    NAME = "Global\\MinerSentry-PMC"
+    NAMESPACE = "MinerSentry"
+    NAME = NAMESPACE + "\\PMC"
+    SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 
     def __init__(self) -> None:
         self._handle = None
+        self.namespaced = False
 
     def acquire(self) -> bool:
+        if not _admin_namespace():
+            return True                                   # sample unlocked
+        self.namespaced = True
         k32 = ctypes.WinDLL("kernel32", use_last_error=True)
         k32.CreateMutexW.restype = wintypes.HANDLE
         k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
         k32.WaitForSingleObject.restype = wintypes.DWORD
         k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
         handle = k32.CreateMutexW(None, False, self.NAME)
         if not handle:
-            return False
+            return True
         state = k32.WaitForSingleObject(handle, 0)
         if state not in (0x00000000, 0x00000080):      # OBJECT_0, ABANDONED
-            k32.CloseHandle(wintypes.HANDLE(handle))
-            return False
+            k32.CloseHandle(handle)
+            return False                               # held by another MinerSentry
         self._handle = handle
         return True
 

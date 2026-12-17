@@ -214,7 +214,7 @@ def should_alert(verdict: str, min_verdict: str) -> bool:
 
 
 def deep_targets(targets: list[int], swept: set[int], now: float, next_deep: float,
-                 interval: float) -> tuple[list[int], float]:
+                 interval: float, eager=()) -> tuple[list[int], float]:
     """What the next background deep sweep covers, and when the one after it
     is due. Pure, so it is unit-tested.
 
@@ -223,10 +223,15 @@ def deep_targets(targets: list[int], swept: set[int], now: float, next_deep: flo
     memory-scanned: a process that has just become busy is looked at on the
     next pass, not up to `interval` later. Each is scanned once that way, so
     a machine with many busy processes does not sweep continuously.
+
+    `eager` are targets due their first whole read (Engine.wants_whole_read):
+    a padded process swept before its CPU history said it was busy was only
+    sampled, and waited for the timer; in a real run that took 126 s.
     """
     if now >= next_deep:
         return list(targets), now + interval
-    return [pid for pid in targets if pid not in swept], next_deep
+    want = set(eager)
+    return [pid for pid in targets if pid not in swept or pid in want], next_deep
 
 
 def _sweep(engine: Engine, pids: list[int], log: AuditLog) -> None:
@@ -340,9 +345,11 @@ def run(cfg: Config | None = None, once: bool = False,
         deep = once and cfg.deep_auto_interval > 0
         try:
             results = engine.scan_once(deep=deep)
+            failed = False
         except Exception as e:  # noqa: BLE001 - a bad pass must not end the watch
             log.event(f"scan error: {type(e).__name__}: {e}")
             results = []
+            failed = True
         # Transient processes: alert once each. The engine has already
         # journalled them, so this is only the notification.
         transient = list(getattr(engine, "transient", []))
@@ -369,9 +376,13 @@ def run(cfg: Config | None = None, once: bool = False,
                 body = f"{r.name} (pid {r.pid}) scored {r.score}/100 — {r.signal_summary}"
                 if not (icon and icon.notify(title, body)):
                     notify(title, body, cfg)
+        # A failed pass saw no processes, not "every process exited":
+        # pruning on it forgot what had been alerted, and the next pass
+        # alerted on all of it again.
         live = {r.pid for r in results}
-        for pid in [p for p in alerted if p not in live]:
-            alerted.pop(pid, None)
+        if not failed:
+            for pid in [p for p in alerted if p not in live]:
+                alerted.pop(pid, None)
         if once:
             # The process-event helper holds a WMI subscription, and WMI has a
             # per-user quota on those. A once=True call that leaked one would
@@ -379,14 +390,17 @@ def run(cfg: Config | None = None, once: bool = False,
             engine.close()
             return alerts
         if cfg.deep_auto_interval > 0 and (sweeper is None or not sweeper.is_alive()):
-            pick, next_deep = deep_targets(list(engine._deep_targets), swept, now,
-                                           next_deep, cfg.deep_auto_interval)
+            targets = list(engine._deep_targets)
+            pick, next_deep = deep_targets(
+                targets, swept, now, next_deep, cfg.deep_auto_interval,
+                eager=[pid for pid in targets if engine.wants_whole_read(pid)])
             if pick:
                 swept.update(pick)
                 sweeper = threading.Thread(target=_sweep, args=(engine, pick, log),
                                            name="deep-sweep", daemon=True)
                 sweeper.start()
-        swept &= live
+        if not failed:
+            swept &= live
         time.sleep(max(0.5, cfg.scan_interval))
 
 
@@ -498,7 +512,7 @@ def _processes_running(path: str) -> list:
     want = os.path.normcase(os.path.abspath(path))
     found = []
     for p in psutil.process_iter(["exe"]):
-        exe = p.info.get("exe")
+        exe = winpaths.image_path(p.pid) or p.info.get("exe")
         if p.pid in keep or not exe:
             continue
         if os.path.normcase(os.path.abspath(exe)) == want:
@@ -513,6 +527,48 @@ def _processes_running(path: str) -> list:
 STOP_EVENT = "Global\\MinerSentryWatcherStop"
 STOP_EVENT_SDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
 _stop_handle = None              # kept open for the life of the watcher
+
+
+ERROR_ALREADY_EXISTS = 183
+SYSTEM_SID = "S-1-5-18"
+# Set when the stop event already existed, created by someone other than
+# SYSTEM: the owner's SID. Something made it first to stop the watcher.
+stop_event_squatter: str | None = None
+
+
+def kernel_object_owner(handle) -> str | None:
+    """The owner SID ("S-1-5-18") of a kernel object, or None. Windows only."""
+    if sys.platform != "win32":
+        return None
+    import ctypes
+    from ctypes import wintypes
+    try:
+        adv = ctypes.WinDLL("advapi32", use_last_error=True)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        adv.GetSecurityInfo.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.DWORD,
+                                        ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+                                        ctypes.c_void_p, ctypes.c_void_p,
+                                        ctypes.POINTER(ctypes.c_void_p)]
+        adv.GetSecurityInfo.restype = wintypes.DWORD
+        adv.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.LPWSTR)]
+        k32.LocalFree.argtypes = [ctypes.c_void_p]
+        SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION = 6, 0x1
+        owner, sd = ctypes.c_void_p(), ctypes.c_void_p()
+        if adv.GetSecurityInfo(handle, SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION,
+                               ctypes.byref(owner), None, None, None, ctypes.byref(sd)) != 0:
+            return None
+        try:
+            text = wintypes.LPWSTR()
+            if not adv.ConvertSidToStringSidW(owner, ctypes.byref(text)):
+                return None
+            try:
+                return text.value
+            finally:
+                k32.LocalFree(text)
+        finally:
+            k32.LocalFree(sd)
+    except (AttributeError, OSError):
+        return None
 
 
 def listen_for_stop(grace: float = 10.0) -> bool:
@@ -550,10 +606,26 @@ def listen_for_stop(grace: float = 10.0) -> bool:
                 STOP_EVENT_SDDL, 1, ctypes.byref(sd), None):
             return False
         sa = SECURITY_ATTRIBUTES(ctypes.sizeof(SECURITY_ATTRIBUTES), sd, False)
+        ctypes.set_last_error(0)
         handle = k32.CreateEventW(ctypes.byref(sa), True, False, STOP_EVENT)
+        existed = ctypes.get_last_error() == ERROR_ALREADY_EXISTS
         k32.LocalFree(sd)
         if not handle:
             return False
+        # An event that already exists comes back with ITS creator's DACL,
+        # not ours. Any user may create objects in Global\ (measured), so
+        # one created first by anything running as a user let that user set
+        # it, and stop the watcher every time the task restarted it. Only one
+        # SYSTEM made is listened to; otherwise there is no graceful stop and
+        # an administrator's stop falls back to ending the task.
+        if existed:
+            owner = kernel_object_owner(handle)
+            if owner != SYSTEM_SID:
+                global stop_event_squatter
+                stop_event_squatter = owner or "unknown"
+                k32.CloseHandle.argtypes = [wintypes.HANDLE]
+                k32.CloseHandle(handle)
+                return False
         # The task starts the watcher only when nothing else runs it, so a
         # request still set is left over from the copy before this one.
         k32.ResetEvent(handle)
@@ -665,6 +737,9 @@ def _ours(folder: str) -> bool:
             os.path.isfile(os.path.join(folder, "_tkinter.pyd")))
 
 
+_ADMIN_OWNERS = ("S-1-5-18", "S-1-5-32-544")   # SYSTEM, Administrators
+
+
 def _system_temp_dirs() -> list[str]:
     """Where the packaged program unpacks when it runs as SYSTEM."""
     win = winpaths.windows_dir()
@@ -680,8 +755,9 @@ def sweep_unpacked(roots: list[str] | None = None, min_age: float = 10.0) -> lis
     Task Scheduler, at shutdown, or by a reinstall) that never happens, and
     every stop left about 30 MB in the SYSTEM temp folder.
 
-    A folder is deleted only if it is MinerSentry's (`_ours`), isn't a
-    link, wasn't just created, isn't this process's own, and can be renamed:
+    A folder is deleted only if it is owned by SYSTEM or Administrators, is
+    MinerSentry's (`_ours`), isn't a link, wasn't just created, isn't this
+    process's own, and can be renamed:
     Windows refuses to rename a folder while a file in it is open, so a
     folder a running copy still uses is left alone.
     """
@@ -710,6 +786,14 @@ def sweep_unpacked(roots: list[str] | None = None, min_age: float = 10.0) -> lis
                 continue
             if not stat.S_ISDIR(st.st_mode) or \
                     getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            # Any user may create folders in C:\Windows\Temp (measured), so a
+            # name and a marker file inside prove nothing. One owned by the
+            # user, deleted by SYSTEM, let the user swap a subfolder for a
+            # junction mid-delete and have SYSTEM delete wherever it led. A
+            # folder the packaged watcher unpacked is owned by SYSTEM (or
+            # Administrators), and a user can neither create one nor write in it.
+            if winpaths.file_owner_sid(e.path) not in _ADMIN_OWNERS:
                 continue
             if m.group(1):
                 # Renamed by an earlier sweep whose delete didn't finish.
@@ -1219,6 +1303,14 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.load(args.config)
     for w in cfg.load_warnings:
         print(f"config: {w}", file=sys.stderr)
+    if stop_event_squatter and not args.no_alerts:
+        # The watcher's event lines go nowhere (there is no window), and this
+        # one means something is working to switch it off: tell the user.
+        notify("MinerSentry: something tried to stop the background watcher",
+               f"Another program ({stop_event_squatter}) created the watcher's "
+               "stop signal before it started, which would have let it stop the "
+               "watcher at will. The watcher ignored it and keeps running. "
+               "Run a full scan.", cfg)
     print(f"MinerSentry watching (elevated={is_elevated()}); "
           f"detections go to {AuditLog().path}", file=sys.stderr)
     icon = None

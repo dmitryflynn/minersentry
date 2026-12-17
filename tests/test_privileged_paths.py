@@ -113,7 +113,8 @@ def test_posix_paths_must_be_root_only(tmp_path):
 
 
 # == the PMU lock ===========================================================
-@pytest.mark.skipif(not WINDOWS, reason="a Windows mutex")
+@pytest.mark.skipif(not WINDOWS or not service.is_elevated(),
+                    reason="the lock's namespace is for administrators")
 def test_only_one_counter_sampler_runs_at_a_time():
     """The SYSTEM watcher and an elevated GUI used to stop each other's
     trace: each window starts by stopping a session of the same name."""
@@ -138,6 +139,30 @@ def test_only_one_counter_sampler_runs_at_a_time():
     t.start()
     t.join()
     assert seen["got"] is True
+
+
+@pytest.mark.skipif(not WINDOWS, reason="Windows named objects")
+def test_a_user_holding_the_old_lock_name_does_not_stop_sampling():
+    """Any user may create objects in Global\\. Holding
+    Global\\MinerSentry-PMC used to keep the watcher from ever sampling the
+    counters. Nor can a user reach the lock that replaced it."""
+    import ctypes
+    from ctypes import wintypes
+    from minersentry import etwpmc
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = wintypes.HANDLE
+    k32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    squat = k32.CreateMutexW(None, True, "Global\\MinerSentry-PMC")   # owned at once
+    try:
+        lock = etwpmc._MachineLock()
+        assert lock.acquire()
+        lock.release()
+    finally:
+        if squat:
+            k32.CloseHandle(squat)
+    if not service.is_elevated():
+        assert etwpmc._admin_namespace() is None          # a user can't reach the lock
 
 
 # == system folders inside registry values ==================================

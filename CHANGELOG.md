@@ -31,6 +31,64 @@ advisory. Releases and downloads are on the
   false-positive corpus, run with counters live, is still 0 of 10; its two
   256 MiB numpy jobs have the region and stay Clean.
 
+### Fixes from a test run of the watcher
+
+- **A padded miner is read in full on its first sweep.** A process swept
+  before its CPU history marked it busy was only sampled, then waited for the
+  45 s timer; in a real run the padded test target took 126 s to convict. A
+  process due its first full read is now swept again at once. Timed scan by
+  scan, the target's full read began as soon as its CPU signal appeared
+  (40 s) and it was convicted at 82 s; another run took 90 s, and one with
+  test suites competing for the CPU took 132 s.
+- **A conviction from a full read holds.** Full reads come at most every 10
+  minutes and the sweeps between them sample. A sample that missed the
+  strings replaced the result, so the padded target read Likely Miner at
+  90 s, Clean at 102 s, and alerted again at the next full read. What a full
+  read found now stays until the next one, for that process only.
+- **No repeated alert after a failed pass.** A pass that raised left the
+  list of processes already alerted on looking empty, and it was pruned
+  against it, so the next pass alerted on every miner again.
+- **A reused process ID doesn't inherit the full-read wait.** The record of
+  when a process was last read in full was keyed by PID alone; a new process
+  given that PID waited up to 10 minutes for its first full read.
+
+### Security
+
+- **The watcher's temp cleanup can't be turned on other files.** Running as
+  SYSTEM, it deletes the `_MEI` folders the packaged program leaves in
+  `C:\Windows\Temp`. Any user can create folders there. One named
+  `_MEI...-stale` was deleted with no other check, and one named `_MEI...`
+  needed only a marker file anyone can write. The user who made the folder
+  could swap a subfolder for a junction while it was being deleted, and
+  SYSTEM deleted wherever the junction led: a known route from a standard
+  account to full control of the machine. Only folders owned by SYSTEM or
+  Administrators are deleted now; a user can neither create nor write in one.
+- **Renaming a running miner no longer borrows another file's signature.**
+  Windows lets a running program be renamed, and the path MinerSentry asked
+  about was the one it started from. A miner started outside the protected
+  folders, renamed while running, with a signed program copied to its old
+  path, was judged by that program's signature and trusted, which lowers its
+  memory and name signals; quarantine looked for it under the old path and
+  could not find it to stop it. The path now comes from the file the process
+  is running (QueryFullProcessImageName), and that file is held open while its
+  signature is checked so it can't be swapped mid-check.
+- **The signature cache follows the file.** It was keyed by path alone, so a
+  signed program checked once left "trusted" behind for whatever was written
+  to that path later, for as long as the watcher ran. It is keyed by size,
+  modification time and file ID as well.
+- **The watcher's stop signal can't be planted.** Any user can create named
+  objects in `Global\`, and an event that already exists comes back with its
+  creator's permissions, not the ones MinerSentry asks for. A program running
+  as the user that created `Global\MinerSentryWatcherStop` first could stop
+  the watcher whenever it liked, and again each time the task restarted it.
+  The watcher now listens only to an event SYSTEM created; one created by
+  anyone else is ignored and the user is told.
+- **The counter lock can't be held by a user.** The lock that keeps two
+  copies from sampling counters at once was `Global\MinerSentry-PMC`. A user
+  process that created and held it kept the watcher from ever sampling, which
+  switched off the counter signal RandomX light mode depends on. The lock now
+  lives in a private namespace only administrators can open.
+
 ## 1.0.4 (2026-12-13)
 
 ### Background watcher
