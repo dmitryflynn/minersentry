@@ -297,11 +297,20 @@ class Config:
         ("dataset", 60, "memory", 60, 82),
         # RandomX-shaped counters (few branches, heavy L3 traffic that hits)
         # + a corroborating artifact: catches a miner by its work even when
-        # throttled. Only the fast-mode shape scores (perf_score_strong); the
-        # light-mode shape is not scored because plain hashing matches it.
+        # throttled. The fast-mode shape scores perf_score_strong; the
+        # light-mode shape alone is not scored because plain hashing matches
+        # it, and scores perf_score_light only beside a 256 MiB cache region.
         ("perf", 70, "dataset", 60, 85),
         ("perf", 40, "memory", 60, 82),
         ("perf", 40, "name", 70, 85),
+        # RandomX light mode: its counter shape plus a region the size of its
+        # 256 MiB cache. Suspicious, not Likely Miner: a Monero node verifying
+        # blocks runs RandomX in light mode too. With miner strings or mining
+        # arguments beside the cache it convicts, even throttled under the
+        # CPU floor, like the ~2 GiB dataset pairs above.
+        ("perf", 50, "dataset", 50, 55),
+        ("dataset", 50, "memory", 60, 82),
+        ("dataset", 50, "cmdline", 40, 88),
         # Mining arguments (pool URL / wallet / miner-only flags) + the work.
         # Thresholds are low on the behavioral side on purpose: the arguments
         # already say what the process is for, so a miner throttled under the
@@ -429,6 +438,10 @@ class Config:
     # throttled stealth miner can't hide under the CPU floor.
     dataset_private_bytes: int = 1900 * 1024 * 1024
     dataset_score: int = 70
+    # A private region the size of RandomX's light-mode cache (256 MiB). Below
+    # every existing dataset pair's 60 on purpose: 256 MiB is a far less
+    # unusual size than 2 GiB, so it pairs only through its own rules.
+    rx_cache_score: int = 50
 
     # -- command-line signal -------------------------------------------------
     cmdline_enabled: bool = True
@@ -454,6 +467,8 @@ class Config:
     pmu_light_llc_hit_min: float = 0.60
     pmu_light_llc_refs_min: float = 4.0
     perf_score_strong: int = 75         # fast-mode shape
+    # Light-mode shape, scored only beside a 256 MiB cache-sized region.
+    perf_score_light: int = 50
 
     # -- update check (updates.py) ---------------------------------------------
     # The window asks GitHub's public API, a few seconds after it opens and

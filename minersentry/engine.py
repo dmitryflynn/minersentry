@@ -476,13 +476,14 @@ class Engine:
                                   name_sig.detail + " (trusted-signed: dampened)")
 
         large_dataset = bool(info.mem_result and info.mem_result.large_page_dataset)
+        rx_cache = bool(info.mem_result and info.mem_result.rx_cache_region)
         return [
             cpu_sig, gpu_sig, mem_sig,
             score_network(self._pool_hits(info.pid, raddrs, now), cfg),
             name_sig,
             score_probe(self._probe_drops.get(info.pid, 0.0), cfg),
-            score_dataset(large_dataset, cfg),
-            score_perf(self._perf_counts.get(info.pid), cfg),
+            score_dataset(large_dataset, cfg, rx_cache),
+            score_perf(self._perf_counts.get(info.pid), cfg, rx_cache),
             self._cmdline_signal(info.pid),
             score_swarm(*self._swarm.get(info.pid, (0, 0.0)), cfg),
             score_stealth(self._stealth_reasons(info), cfg),

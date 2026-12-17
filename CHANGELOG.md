@@ -19,6 +19,17 @@ advisory. Releases and downloads are on the
   A process holding a core from outside the system and program folders is now
   read in full up to 768 MiB, at most once every 10 minutes; the same target
   scores Likely Miner. The false-positive corpus is still 0 of 10.
+- **RandomX light mode no longer reads Clean.** Light mode skips the ~2 GiB
+  dataset, and its counter shape matches plain SHA-256 hashing, so a
+  light-mode miner with no strings, arguments or known pool scored Clean. It
+  does keep a 256 MiB cache. That region alone proves nothing (a 256 MiB numpy
+  array has the same size), but plain hashing doesn't hold one, and the
+  light-mode shape next to it is now Suspicious: measured on the RandomX reference implementation at 1 and 2
+  threads, throttled to 25%, and without the JIT, all 55. It stops there
+  because a Monero node verifying blocks does the same. Miner strings or
+  mining arguments next to the cache convict, even under the CPU floor. The
+  false-positive corpus, run with counters live, is still 0 of 10; its two
+  256 MiB numpy jobs have the region and stay Clean.
 
 ## 1.0.4 (2026-12-13)
 

@@ -106,6 +106,7 @@ class MemScanResult:
     regions_scanned: int = 0
     hits: list[MemHit] = field(default_factory=list)
     large_page_dataset: bool = False  # a committed region >= ~2 GiB (RandomX)
+    rx_cache_region: bool = False     # a private region the size of RandomX's 256 MiB cache
     injected_hits: int = 0            # markers found in private executable memory
     regions_failed: int = 0
     coverage_status: str = "not_scanned"
@@ -215,6 +216,21 @@ def chunks(offset: int, length: int, chunk: int = READ_CHUNK,
         yield offset + done - back, size + back, size
         done += size
 LARGE_DATASET_BYTES = 2 * 1024 * 1024 * 1024 - (64 * 1024 * 1024)  # ~2 GiB
+
+# RandomX light mode keeps only its cache: RANDOMX_ARGON_MEMORY (262,144 KiB)
+# of Argon2 output. The reference implementation allocates it with the C heap,
+# which on Windows is one private region of 256 MiB plus a 4 KiB header page
+# (measured: 268,439,552 bytes, with or without the JIT, at 1 and 4 threads);
+# with large pages it is exactly 256 MiB. The slack allows for allocators that
+# add a header or round up. The size alone is weak evidence (a 256 MiB numpy
+# array matches it), so scoring never lets it decide a verdict by itself.
+RX_CACHE_BYTES = 256 * 1024 * 1024
+RX_CACHE_SLACK = 2 * 1024 * 1024
+
+
+def is_rx_cache_sized(size: int) -> bool:
+    """A region the size of RandomX's light-mode cache. Pure."""
+    return RX_CACHE_BYTES <= size <= RX_CACHE_BYTES + RX_CACHE_SLACK
 
 
 def _wide(marker: bytes) -> bytes:
@@ -381,6 +397,8 @@ def _scan_windows(pid: int, budget_bytes: int, max_region_read: int,
                 result.large_page_dataset = True
 
             is_private = mbi.Type == MEM_PRIVATE
+            if committed and is_private and is_rx_cache_sized(region_size):
+                result.rx_cache_region = True
             if committed and readable and not guarded and budget.left(is_private) > 0:
                 for off, want in sample_offsets(region_size, max_region_read, region_samples):
                     want = min(want, budget.left(is_private))
@@ -453,6 +471,12 @@ def maps_has_large_dataset(regions: list[tuple[int, int, str, str]],
                for start, end, perms, _path in regions)
 
 
+def maps_has_rx_cache(regions: list[tuple[int, int, str, str]]) -> bool:
+    """True if an anonymous private mapping is RandomX-cache-sized. Pure."""
+    return any("p" in perms and not path and is_rx_cache_sized(end - start)
+               for start, end, perms, path in regions)
+
+
 def _scan_linux(pid: int, budget_bytes: int, max_region_read: int,
                 large_dataset_bytes: int, region_samples: int = 4,
                 other_budget_bytes: int = MAX_OTHER_BYTES) -> MemScanResult:
@@ -476,6 +500,7 @@ def _scan_linux(pid: int, budget_bytes: int, max_region_read: int,
     # The large-dataset flag comes from region SIZES in maps alone, so it is set
     # even when we lack permission to read the bytes.
     result.large_page_dataset = maps_has_large_dataset(regions, large_dataset_bytes)
+    result.rx_cache_region = maps_has_rx_cache(regions)
 
     seen: set[str] = set()
     try:

@@ -33,7 +33,13 @@ and named in the detail, but it is NOT scored: SHA-256 over a 16 MiB buffer
 has the same shape. In the calibration it missed far more (38% hits) because
 other workloads were evicting its buffer; run alone, the buffer fits in L3 and
 it matched the light-mode shape in the false-positive corpus. A shape that
-benign hashing reaches whenever the cache is quiet is not evidence.
+benign hashing reaches whenever the cache is quiet is not evidence on its own.
+
+Light mode does hold something plain hashing does not: its 256 MiB cache, one
+private region of 268,439,552 bytes (256 MiB + a 4 KiB heap header) in the
+reference implementation. Beside that region (memscan.is_rx_cache_sized) the
+light shape scores `perf_score_light`, which with the cache makes a process
+Suspicious. Not more: a Monero node verifying blocks runs light mode too.
 
 Calibration (one machine, Intel hybrid; AMD's L3 events are not verified):
 bench/pmu_calibration.md.

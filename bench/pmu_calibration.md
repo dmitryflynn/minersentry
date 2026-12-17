@@ -80,7 +80,7 @@ sits below that.
 | Shape | Branches / 1k | L3 hit rate | L3 refs / 1k | Score |
 |---|---|---|---|---|
 | fast | 30–70 | ≥ 70% | ≥ 15 | `perf_score_strong` (75) |
-| light | ≤ 20 | ≥ 60% | ≥ 4 | not scored (named in the detail only) |
+| light | ≤ 20 | ≥ 60% | ≥ 4 | `perf_score_light` (50) only beside a 256 MiB cache-sized region; otherwise named in the detail only |
 
 Fewer than 2,000,000 instructions in the window is "no data", never clean.
 The signal stays out of the weighted blend and convicts only through the
@@ -103,11 +103,14 @@ context switches a second to process).
 - **One machine, one vendor.** AMD reports L3 through different events, and
   the `LLCReference` / `LLCMisses` sources may not exist or may mean something
   else there. Unverified.
-- **The light-mode shape is not evidence, so it is not scored.** In this
-  calibration SHA-256 was separated from it only by its hit rate (38% against
-  74%). In the false-positive corpus (2026-12-04, counters live) SHA-256 over a
-  16 MiB buffer ran alone, its buffer stayed in L3, and it matched the
-  light-mode shape. Light mode is still named in the signal's detail.
+- **The light-mode shape alone is not evidence, so alone it is not scored.**
+  In this calibration SHA-256 was separated from it only by its hit rate (38%
+  against 74%). In the false-positive corpus (2026-12-04, counters live)
+  SHA-256 over a 16 MiB buffer ran alone, its buffer stayed in L3, and it
+  matched the light-mode shape. Since 2026-12-16 it scores next to a private
+  region the size of light mode's 256 MiB cache (RandomX v1.2.3 allocates
+  268,439,552 bytes: 256 MiB plus a 4 KiB heap header), which plain hashing
+  does not hold, and the pair is Suspicious. See the light-mode section below.
 - **HPC code could share the fast-mode shape.** Branch-light numeric kernels
   with an L3-sized working set were not in the benign set. This is why the
   signal convicts only alongside something miner-specific.
@@ -118,3 +121,40 @@ context switches a second to process).
 - **Large pages.** The benchmark ran without them, as most unprivileged miners
   do. A miner with large pages makes fewer TLB walks; the branch density
   should not change, and the L3 figures were not re-measured.
+
+## Light mode and its cache (2026-12-16)
+
+Same machine, RandomX v1.2.3 rebuilt from source with w64devkit GCC 2.12.1;
+`--verify` reproduced the published reference hash. Light mode keeps no
+dataset, only its cache, and the reference implementation allocates that with
+the C heap: one private region of **268,439,552 bytes** (256 MiB plus a 4 KiB
+header page), with and without `--jit`, with `--secure`, and at 1 and 4
+threads. `--largePages` could not run without the lock-pages privilege; it
+would allocate exactly 256 MiB, which `memscan.is_rx_cache_sized` (256 MiB to
+256 MiB + 2 MiB) accepts.
+
+A survey of every process the machine had open found no private region in
+255-260 MiB: 164 processes unelevated, 362 elevated (services included). That
+says the size is uncommon on an ordinary desktop, not that it is rare: a
+256 MiB numpy array lands in the same window (see the corpus below), so the
+region never decides a verdict without the light-mode shape.
+
+End to end through the Engine, elevated, after 30 s of light passes and one
+deep sweep:
+
+| Workload | perf | dataset | Verdict |
+|---|---|---|---|
+| RandomX light, 1 thread, JIT | 7 branches, 15 L3 refs per 1k, 75% hits: 50 | cache region: 50 | Suspicious 55 |
+| RandomX light, 2 threads, JIT | 7 / 10 / 75%: 50 | 50 | Suspicious 55 |
+| RandomX light, throttled to 25% | 7 / 14 / 75%: 50 | 50 | Suspicious 55 |
+| RandomX light, interpreter | 7 / 17 / 74%: 50 | 50 | Suspicious 55 |
+| SHA-256 over a 16 MiB buffer | 6 / 9 / 36%: 0 | none: 0 | Clean 30 |
+
+The false-positive corpus run elevated the same day (counters live) stayed 0
+of 10. Its two numpy workloads over 256 MiB arrays had the cache-sized region
+(`dataset 50`) and stayed Clean at 32, because their shape is nowhere near
+light mode's (174 and 200 branches per 1k).
+
+It stops at Suspicious on purpose. A Monero node verifying blocks runs RandomX
+in light mode and would look the same. Miner strings or mining arguments next
+to the cache convict (82 and 88), as they do next to the ~2 GiB dataset.
