@@ -278,6 +278,8 @@ contains some strings can't set it off.
   what the program is for, so little else is needed. A miner throttled to a third
   of a core is still caught.
 - a process that **slows down under the evasion probe** while using CPU
+- a 256 MiB region the size of RandomX's **light-mode cache** **+** miner strings
+  or mining arguments, however little CPU it uses
 - a **share-like beat** on a connection **+** miner strings, mining arguments or
   concealment (never load alone, because heartbeats look the same)
 - a saturated **GPU** **+** miner strings, a known miner name or a pool connection
@@ -964,9 +966,14 @@ the window stuck on "Scan error".
 - The `perf` thresholds come from a single Intel machine
   ([bench/pmu_calibration.md](bench/pmu_calibration.md)). AMD's L3 events haven't
   been verified and the Linux version hasn't run on real hardware yet. RandomX
-  light mode (the 256 MiB cache trick) is mentioned in the detail but not scored,
-  because ordinary SHA-256 hashing over a buffer that fits in L3 looks the same.
-  The signal only convicts alongside something miner-specific. An earlier version
+  light mode (the 256 MiB cache trick) has a counter shape that ordinary SHA-256
+  hashing over a buffer that fits in L3 shares, so on its own it scores nothing.
+  Light mode also holds its cache, one private region of 256 MiB plus a 4 KiB
+  heap header in the reference implementation. That size alone means little (a
+  256 MiB numpy array matches it), but hashing doesn't come with one, so the
+  shape next to that region makes a process *Suspicious*, and stops there because a Monero node verifying blocks runs
+  RandomX in light mode too. The signal only convicts alongside something
+  miner-specific. An earlier version
   counted cache misses per instruction, but real RandomX turned out to miss *less*
   than the Windows desktop compositor, so it could never have fired.
 - There is still a floor. A miner throttled below the CPU threshold with no pool

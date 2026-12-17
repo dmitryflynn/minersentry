@@ -201,18 +201,28 @@ def score_probe(drop: float, cfg: Config) -> Signal:
     return Signal("probe", 0, "no evasion reaction observed")
 
 
-def score_dataset(large_dataset: bool, cfg: Config) -> Signal:
+def score_dataset(large_dataset: bool, cfg: Config, rx_cache: bool = False) -> Signal:
     """A confirmed RandomX-dataset-sized committed region (~2 GiB). Not part of
     the weighted blend on its own (a database or VM can hold 2 GiB too); it
     convicts only in combination with resident miner strings (see the
     dataset+memory conviction rule), which together are diagnostic even when the
-    miner is throttled below the CPU floor."""
+    miner is throttled below the CPU floor.
+
+    Light mode has no dataset, only the 256 MiB cache (memscan.RX_CACHE_BYTES).
+    That size is much less unusual than 2 GiB, so it scores lower
+    (`rx_cache_score`, under every existing dataset pair's 60) and pairs only
+    through its own rules: with miner strings or mining arguments, and with
+    the light-mode counter shape for Suspicious.
+    """
     if large_dataset:
         return Signal("dataset", cfg.dataset_score, "~2 GiB RandomX-sized dataset resident")
+    if rx_cache:
+        return Signal("dataset", cfg.rx_cache_score,
+                      "256 MiB region, the size of RandomX's light-mode cache")
     return Signal("dataset", 0, "no large dataset region")
 
 
-def score_perf(counts: dict | None, cfg: Config) -> Signal:
+def score_perf(counts: dict | None, cfg: Config, rx_cache: bool = False) -> Signal:
     """Score a process's hardware counters against RandomX's shape (pmu.py).
 
     `counts` holds instructions, cycles, LLC references, LLC misses and
@@ -220,6 +230,10 @@ def score_perf(counts: dict | None, cfg: Config) -> Signal:
     kernel trace (Windows, elevated). Kept out of the weighted blend: it is
     one machine's calibration, and some HPC code could share the shape. It
     convicts only alongside something miner-specific (see conviction rules).
+
+    The light-mode shape alone is not scored, because SHA-256 over a buffer
+    that fits in L3 matches it. Next to a 256 MiB region the size of
+    RandomX's cache (`rx_cache`) it is: plain hashing holds no such region.
     """
     from . import pmu
     shape = pmu.classify(counts, cfg)
@@ -228,6 +242,10 @@ def score_perf(counts: dict | None, cfg: Config) -> Signal:
     if shape.kind == "fast":
         return Signal("perf", cfg.perf_score_strong, shape.describe())
     if shape.kind == "light":
+        if rx_cache:
+            return Signal("perf", cfg.perf_score_light, shape.describe()
+                          + ", with a 256 MiB cache-sized region (a Monero "
+                          "node verifying blocks does this too)")
         # Recognised but not scored: straight-line hashing (SHA-256 over a
         # buffer that fits in L3) has the same shape. See pmu.py.
         return Signal("perf", 0, shape.describe() + ", not scored: plain "
