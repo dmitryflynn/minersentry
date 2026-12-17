@@ -142,7 +142,8 @@ def test_the_trust_cache_does_not_outlive_the_file(tmp_path, monkeypatch):
     f.write_bytes(b"MZ signed")
     calls = []
     monkeypatch.setattr(trust, "IS_WINDOWS", True)
-    monkeypatch.setattr(trust, "_winverifytrust", lambda path: calls.append(path) or len(calls) == 1)
+    monkeypatch.setattr(trust, "_winverifytrust", lambda path: calls.append(path) or len(calls) == 1,
+                        raising=False)          # defined on Windows only
     trust._cache.clear()
     assert trust.is_trusted(str(f), (), ()) is True
     assert trust.is_trusted(str(f), (), ()) is True and len(calls) == 1   # cached
